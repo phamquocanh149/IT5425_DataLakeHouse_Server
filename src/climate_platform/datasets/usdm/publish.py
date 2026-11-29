@@ -11,7 +11,9 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
+from climate_platform.datasets.usdm import workspace as usdm_workspace
 from climate_platform.medallion.runner import medallion_lock
+from climate_platform.medallion.transport import restore as transport_restore
 from climate_platform.modules.processing import auto_publish
 from climate_platform.modules.processing.auto_publish import (
     PublishResult,
@@ -171,14 +173,32 @@ class UsdmPublisher:
         with medallion_lock(
             cache_root / "publish.lock", f"USDM publisher already running ({cache_root})"
         ):
-            try:
-                result.bronze_downloaded, result.bronze_cached = download_records(
-                    current, bronze_store, target_for, log=log
-                )
-                prune_cache(uploads, record_targets(current, bronze_store, target_for))
-            except Exception as exc:
-                result.failures["bronze_sync"] = f"{type(exc).__name__}: {exc}"
-                return [], result
+            manifests = transport_restore.manifest_records(current, usdm_workspace.format())
+            if manifests:
+                try:
+                    transport_restore.restore_bundle(
+                        max(manifests, key=record_order),
+                        current,
+                        bronze_store,
+                        uploads,
+                        usdm_workspace.format(),
+                        log=log,
+                    )
+                except transport_restore.WaitingForParts as exc:
+                    result.reason = str(exc)
+                    return [], result
+                except Exception as exc:
+                    result.failures["bundle"] = f"{type(exc).__name__}: {exc}"
+                    return [], result
+            else:
+                try:
+                    result.bronze_downloaded, result.bronze_cached = download_records(
+                        current, bronze_store, target_for, log=log
+                    )
+                    prune_cache(uploads, record_targets(current, bronze_store, target_for))
+                except Exception as exc:
+                    result.failures["bronze_sync"] = f"{type(exc).__name__}: {exc}"
+                    return [], result
 
             try:
                 shapefiles, grid = _prepare_source(uploads, source_root)

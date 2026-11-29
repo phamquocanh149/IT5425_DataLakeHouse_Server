@@ -9,6 +9,7 @@ Each module owns exactly one concern:
 - ``publisher`` — atomic, checksum-verified immutable product publication
 - ``gate``      — eligibility composition (``AllOf``)
 - ``runner``    — ordered stage execution under the lock
+- ``transport`` — dataset-agnostic Bronze workspace snapshots (export → bundle → upload → restore)
 
 Datasets implement ``gate``/``silver``/``gold``/``pipeline`` under ``datasets/<source>/``
 and never edit this package.

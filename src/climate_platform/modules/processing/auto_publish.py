@@ -8,9 +8,10 @@ upload with checksum verification, and the result shape the worker reports.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Protocol
 
+from climate_platform.common.fs import safe_archive_parts as safe_archive_parts
 from climate_platform.common.hashing import file_hash
 
 LAYERS = ("silver", "gold")
@@ -83,26 +84,6 @@ def safe_record_name(filename):
     if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
         raise ValueError("Invalid record filename")
     return name
-
-
-def safe_archive_parts(name):
-    """Split an archive member into safe POSIX parts.
-
-    Reject Windows drive/UNC/root anchors, backslashes, colons and ``..`` so a member
-    cannot escape the extraction root on any platform.
-    """
-    name = str(name or "")
-    if not name or "\x00" in name or "\\" in name:
-        raise ValueError("Archive member uses a forbidden name or path separator")
-    member = PureWindowsPath(name)
-    if member.drive or member.root:
-        raise ValueError("Archive member escapes the extraction root")
-    parts = tuple(part for part in member.parts if part not in ("", "."))
-    if not parts or any(part == ".." for part in parts):
-        raise ValueError("Archive member escapes the extraction root")
-    if any(":" in part for part in parts):
-        raise ValueError("Archive member contains a forbidden drive/stream separator")
-    return parts
 
 
 def check_archive_limits(members):

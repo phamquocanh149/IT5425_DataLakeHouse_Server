@@ -537,7 +537,7 @@ Quy ước: "Tác dụng" = file để làm gì (trách nhiệm); "Nội dung" =
 | Dataset | Module (mỗi file một việc) |
 |---|---|
 | `noaa/` | `spec` · `paths` · `validation` · `bronze` · `gate` · `silver` · `gold` · `pipeline` · `runner_cli` · `processor` |
-| `usgs/` | `bronze` · `paths` · `config` · `errors` · `store` · `validate` · `export` · `preprocess` · `daily` · `grid_huc` · `manifest` · `method` · `silver` · `weekly` · `aggregate` · `gold` · `gold_validate` · `gate` · `pipeline` · `runner_cli` · `stage_cli` · `processor` |
+| `usgs/` | `bronze` · `paths` · `config` · `errors` · `store` · `validate` · `export` · `workspace` · `bundle` · `upload` · `preprocess` · `daily` · `grid_huc` · `manifest` · `method` · `silver` · `weekly` · `aggregate` · `gold` · `gold_validate` · `gate` · `pipeline` · `publish` · `runner_cli` · `stage_cli` · `processor` |
 | `nldas/` | `spec` · `paths` · `deps` · `bronze` · `references` · `partition` · `complete` · `gate` · `silver` · `gold` · `pipeline` · `cli` · `runner_cli` · `processor` |
 | `usdm/` | `bronze` · `worker` · `publisher` · `recipe` · `warehouse` · `pipeline` · `processor` (+ `science.py`, `resources/` byte-pinned) |
 

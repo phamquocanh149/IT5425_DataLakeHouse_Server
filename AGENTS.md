@@ -54,10 +54,11 @@ File này chỉ giữ **rules/convention** để làm việc trong repo. Plan, r
   │   ├── ops/                   # Công cụ vận hành thủ công và init MinIO
   │   ├── portal/                # Demo, publish và benchmark Portal
   │   ├── process_data/          # Entrypoint mỏng (tham khảo) gọi package; crawler tham khảo (ngoại lệ)
+  │   │   ├── upload_workspace.py # CLI chung: export/upload workspace bundle (--source usgs|nldas|noaa|usdm)
   │   │   ├── nldas/             # NLDAS: create_silver/create_gold/run_bronze_to_gold (thin)
   │   │   ├── noaa/              # NOAA: run_noaa_bronze_to_gold (thin) + crawl/verify (ref)
   │   │   ├── usdm/              # CLI replay/verify USDM (thin)
-  │   │   └── usgs/              # USGS: crawl_usgs (crawl ref) + run_usgs/run_usgs_bronze_to_gold
+  │   │   └── usgs/              # USGS: crawl_usgs (crawl ref) + run_usgs/run_usgs_bronze_to_gold + upload_workspace
   │   ├── release/               # Gate release: GIS report và image scan
   │   └── smoke/                 # Smoke test và fault assertions
   ├── src/climate_platform/      # Backend Python, package cài được (không còn server/)
@@ -65,7 +66,7 @@ File này chỉ giữ **rules/convention** để làm việc trong repo. Plan, r
   │   ├── config.py              # ConfigModule: Settings/.env
   │   ├── cli.py                 # Console entry points
   │   ├── common/                # Cross-cutting: errors, middleware, pipes, interceptors, clock, console
-  │   ├── medallion/             # Chuẩn phân tầng Bronze→Silver→Gold: contracts/paths/io/lock/publisher/gate/runner
+  │   ├── medallion/             # Chuẩn phân tầng Bronze→Silver→Gold: contracts/paths/io/lock/publisher/gate/runner + transport/ (export→bundle→upload→restore)
   │   ├── modules/               # Feature modules (controller/service/repository/dto)
   │   │   ├── system/            # /livez /readyz /health + readiness probe
   │   │   ├── auth/              # Authentication + session
@@ -76,10 +77,10 @@ File này chỉ giữ **rules/convention** để làm việc trong repo. Plan, r
   │   │   ├── processing/        # Processor engine + registry (publisher re-export từ medallion)
   │   │   └── portal/            # Portal API (opt-in)
   │   └── datasets/              # Plugin dataset — mỗi dataset chia tầng một-việc
-  │       ├── noaa/              # spec/paths/validation/bronze/gate/silver/gold/pipeline/processor
-  │       ├── usgs/              # bronze/config/store/validate/preprocess/export/silver/weekly/gold/gate/pipeline/processor (Bronze từ Client)
-  │       ├── nldas/             # bronze/silver/gold/gate/pipeline/processor
-  │       └── usdm/              # bronze/worker/publisher/recipe/warehouse/pipeline/processor (+ science/resources byte-pinned)
+│       ├── noaa/              # spec/paths/validation/bronze/gate/silver/gold/pipeline/processor/workspace (bundle transport)
+│       ├── usgs/              # bronze/config/store/validate/export/workspace/bundle/upload/publish/preprocess/silver/weekly/gold/gate/pipeline/processor (Bronze từ Client)
+│       ├── nldas/             # bronze/silver/gold/gate/pipeline/processor/workspace (bundle transport)
+│       └── usdm/              # bronze/worker/publisher/recipe/warehouse/pipeline/processor/workspace (+ science/resources byte-pinned)
   ├── tests/                     # Unit/component tests và integration/
   ├── warehouse/                 # Vùng warehouse/runtime
   ├── compose.yaml

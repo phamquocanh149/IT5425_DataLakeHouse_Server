@@ -7,11 +7,14 @@ from datetime import date
 from pathlib import Path
 
 from climate_platform.datasets.nldas import complete, paths, pipeline, references
+from climate_platform.datasets.nldas import workspace as nldas_workspace
 from climate_platform.medallion.runner import medallion_lock
+from climate_platform.medallion.transport import restore as transport_restore
 from climate_platform.modules.processing.auto_publish import (
     PublishResult,
     download_records,
     prune_cache,
+    record_order,
     record_targets,
     safe_record_name,
     tree_artifacts,
@@ -93,13 +96,31 @@ class NldasPublisher:
         with medallion_lock(
             cache_root / "publish.lock", f"NLDAS publisher already running ({cache_root})"
         ):
-            try:
-                result.bronze_downloaded, result.bronze_cached = sync_bronze(
-                    current, bronze_store, bronze_root, log
-                )
-            except Exception as exc:
-                result.failures["bronze_sync"] = f"{type(exc).__name__}: {exc}"
-                return [], result
+            manifests = transport_restore.manifest_records(current, nldas_workspace.format())
+            if manifests:
+                try:
+                    transport_restore.restore_bundle(
+                        max(manifests, key=record_order),
+                        current,
+                        bronze_store,
+                        bronze_root,
+                        nldas_workspace.format(),
+                        log=log,
+                    )
+                except transport_restore.WaitingForParts as exc:
+                    result.reason = str(exc)
+                    return [], result
+                except Exception as exc:
+                    result.failures["bundle"] = f"{type(exc).__name__}: {exc}"
+                    return [], result
+            else:
+                try:
+                    result.bronze_downloaded, result.bronze_cached = sync_bronze(
+                        current, bronze_store, bronze_root, log
+                    )
+                except Exception as exc:
+                    result.failures["bronze_sync"] = f"{type(exc).__name__}: {exc}"
+                    return [], result
 
             context = pipeline.default_context(
                 self.product,

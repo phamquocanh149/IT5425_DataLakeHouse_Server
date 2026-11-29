@@ -175,6 +175,9 @@ class UsgsPublisher:
                 bundle.restore(data["files"], paths, staging)
                 staging.rename(bronze)
                 shutil.rmtree(uploads)
+            # Imported here so the API/ingestion process does not load the heavy GIS/science
+            # modules when it only registers publishers; ``auto_publish`` also imports this
+            # adapter lazily.
             from climate_platform.datasets.usgs import pipeline
             from climate_platform.datasets.usgs.manifest import verified
 
@@ -236,9 +239,7 @@ class UsgsPublisher:
             and record.s3_object_key
         ]
         eligible = [r for r in current if r.s3_bucket == bronze_store.bucket]
-        manifests = [
-            r for r in eligible if r.dataset_key == bundle.MANIFEST
-        ]
+        manifests = [r for r in eligible if r.dataset_key == bundle.MANIFEST]
         if manifests:
             try:
                 return self._run_bundle(

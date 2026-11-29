@@ -31,3 +31,8 @@ Các stage Silver, Weekly và Gold nằm dưới `medallion/<stage>/build=<UTC t
 Số tuần và ô lưới tùy theo workspace nguồn. Hash đầy đủ nằm trong manifest và tiếp tục
 định danh bundle; các object đã publish dưới prefix cũ không được đổi tên hoặc xóa.
 Ghi riêng trạng thái đối chiếu USGS độc lập trong report Gold.
+
+Tầng vận chuyển dùng chung cho cả bốn nguồn (USGS/NLDAS/NOAA/USDM) nằm ở
+`medallion.transport`; CLI chung là `scripts/process_data/upload_workspace.py` với
+`--source usgs|nldas|noaa|usdm`. Script USGS cũ vẫn giữ nguyên để tương thích. Chi tiết:
+`docs/BRONZE_WORKSPACE_TRANSPORT.md`.

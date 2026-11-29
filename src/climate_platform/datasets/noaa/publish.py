@@ -7,11 +7,14 @@ from pathlib import Path
 
 from climate_platform.datasets.nldas import paths as nldas_paths
 from climate_platform.datasets.noaa import bronze, pipeline, spec
+from climate_platform.datasets.noaa import workspace as noaa_workspace
 from climate_platform.medallion.io import outputs_complete
+from climate_platform.medallion.transport import restore as transport_restore
 from climate_platform.modules.processing.auto_publish import (
     PublishResult,
     download_records,
     prune_cache,
+    record_order,
     record_targets,
     safe_record_name,
     tree_artifacts,
@@ -77,13 +80,33 @@ class NoaaPublisher:
         cache_root.mkdir(parents=True, exist_ok=True)
         calendar = _calendar_path(self.week_dates_csv)
 
-        try:
-            result.bronze_downloaded, result.bronze_cached = sync_bronze(
-                current, bronze_store, bronze_root, log
-            )
-        except Exception as exc:
-            result.failures["bronze_sync"] = f"{type(exc).__name__}: {exc}"
-            return [], result
+        manifests = transport_restore.manifest_records(current, noaa_workspace.format())
+        if manifests:
+            receipt = max(manifests, key=record_order)
+            snapshot = bronze_root / f"ingest_date={receipt.source_date}"
+            try:
+                transport_restore.restore_bundle(
+                    receipt,
+                    current,
+                    bronze_store,
+                    snapshot,
+                    noaa_workspace.format(),
+                    log=log,
+                )
+            except transport_restore.WaitingForParts as exc:
+                result.reason = str(exc)
+                return [], result
+            except Exception as exc:
+                result.failures["bundle"] = f"{type(exc).__name__}: {exc}"
+                return [], result
+        else:
+            try:
+                result.bronze_downloaded, result.bronze_cached = sync_bronze(
+                    current, bronze_store, bronze_root, log
+                )
+            except Exception as exc:
+                result.failures["bronze_sync"] = f"{type(exc).__name__}: {exc}"
+                return [], result
 
         snapshot = _latest_complete_snapshot(bronze_root)
         if snapshot is None:
