@@ -6,8 +6,12 @@ import json
 import os
 import shutil
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
+from climate_platform.common.hashing import file_hash
+from climate_platform.datasets.usgs import bundle
+from climate_platform.medallion.runner import medallion_lock
 from climate_platform.modules.processing import auto_publish
 from climate_platform.modules.processing.auto_publish import (
     PublishResult,
@@ -83,6 +87,144 @@ class UsgsPublisher:
         self.start = start or os.environ.get("USGS_START", "2020-01-01")
         self.end = end or os.environ.get("USGS_END", "2022-12-31")
 
+    @staticmethod
+    def _workspace_regions(bronze):
+        partitions = Path(bronze) / "normalized"
+        regions = sorted(
+            path.name.removeprefix("region=")
+            for path in partitions.glob("region=*")
+            if path.is_dir()
+        )
+        if not regions:
+            raise ValueError("USGS workspace has no normalized region partitions")
+        return tuple(regions)
+
+    @staticmethod
+    def _workspace_site_count(bronze):
+        return len(
+            {
+                path.stem
+                for path in (Path(bronze) / "normalized").glob("region=*/year=*/*.parquet")
+                if path.is_file()
+            }
+        )
+
+    @staticmethod
+    def _build_label(created_at):
+        value = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        if value.tzinfo is None:
+            raise ValueError("USGS stage manifest timestamp must include a timezone")
+        return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S.%fZ")
+
+    def _run_bundle(self, receipt, records, store, root, log):
+        result = PublishResult(source=self.source, bronze_records=len(records))
+        root.mkdir(parents=True, exist_ok=True)
+        with medallion_lock(root / "publish.lock", "USGS bundle already running"):
+            inventory = root / "manifest.json"
+            store.download(
+                receipt.s3_object_key,
+                inventory,
+                expected_size=receipt.size_bytes,
+                expected_sha256=receipt.sha256,
+            )
+            data = bundle.load_manifest(inventory)
+            if bundle.manifest_source_date(data) != receipt.source_date:
+                raise ValueError("USGS bundle source date does not match its registry record")
+            snapshot = root / receipt.sha256
+            snapshot.mkdir(exist_ok=True)
+            bronze = snapshot / "bronze"
+            candidates = {
+                r.dataset_key: r
+                for r in records
+                if r.client_id == receipt.client_id and r.source_date == receipt.source_date
+            }
+            if not bronze.exists():
+                staging = snapshot / "staging"
+                if staging.exists():
+                    shutil.rmtree(staging)
+                staging.mkdir()
+                uploads = snapshot / "parts"
+                uploads.mkdir(exist_ok=True)
+                paths = []
+                for index, entry in enumerate(data["parts"]):
+                    key = bundle.part_key(receipt.sha256, index)
+                    record = candidates.get(key)
+                    if record is None:
+                        result.reason = f"Waiting for USGS part {index}"
+                        return [], result
+                    if (record.sha256, record.size_bytes) != (entry["sha256"], entry["size"]):
+                        raise ValueError(f"USGS part {index} does not match manifest")
+                    path = uploads / f"{index:04d}"
+                    paths.append(path)
+                    if (
+                        path.is_file()
+                        and path.stat().st_size == record.size_bytes
+                        and file_hash(path) == record.sha256
+                    ):
+                        result.bronze_cached += 1
+                    else:
+                        if shutil.disk_usage(uploads).free < record.size_bytes:
+                            raise ValueError("Insufficient space to download USGS Bronze")
+                        store.download(
+                            record.s3_object_key,
+                            path,
+                            expected_size=record.size_bytes,
+                            expected_sha256=record.sha256,
+                        )
+                        result.bronze_downloaded += 1
+                bundle.restore(data["files"], paths, staging)
+                staging.rename(bronze)
+                shutil.rmtree(uploads)
+            from climate_platform.datasets.usgs import pipeline
+            from climate_platform.datasets.usgs.manifest import verified
+
+            cfg = pipeline.config_from_values(
+                {
+                    "output": str(bronze),
+                    "silver_root": str(snapshot / "silver"),
+                    "gold_root": str(snapshot / "gold"),
+                    "regions": self._workspace_regions(bronze),
+                }
+            )
+            report = pipeline.run(
+                cfg,
+                bronze / "grid_huc_inputs/grid.csv",
+                bronze / "grid_huc_inputs/wbd/WBDHU8.gpkg",
+                log=log,
+            )
+            result.ready, result.reason = report.ready, report.reason
+            result.failures.update(report.failures)
+            regions = self._workspace_regions(bronze)
+            region_label = "-".join(regions)
+            site_count = self._workspace_site_count(bronze)
+            if not site_count:
+                raise ValueError("USGS workspace has no normalized site files")
+            bundle_label = f"{site_count}sites-{receipt.sha256[:16]}"
+            result.details = {
+                **report.details,
+                "bundle_sha256": receipt.sha256,
+                "bundle_prefix": (
+                    f"{self.key_prefix}/snapshot={receipt.source_date}/region={region_label}"
+                    f"/bundle={bundle_label}"
+                ),
+            }
+            if not result.ready or result.failures:
+                return [], result
+            artifacts = []
+            for stage in ("silver", "weekly", "gold"):
+                run = Path(report.details[f"{stage}_run"])
+                pipeline_manifest = verified(run, expected_stage=stage)
+                layer = "gold" if stage == "gold" else "silver"
+                prefix = (
+                    f"{result.details['bundle_prefix']}/medallion/{stage}"
+                    f"/build={self._build_label(pipeline_manifest['created_at'])}"
+                )
+                for name in [item["path"] for item in pipeline_manifest["outputs"]] + [
+                    "manifest.json"
+                ]:
+                    artifacts.append(auto_publish.Artifact(layer, run / name, f"{prefix}/{name}"))
+            return artifacts, result
+
     def run(self, records, *, bronze_store, cache_root, log=print):
         result = PublishResult(source=self.source)
         current = [
@@ -93,6 +235,23 @@ class UsgsPublisher:
             and record.is_current
             and record.s3_object_key
         ]
+        eligible = [r for r in current if r.s3_bucket == bronze_store.bucket]
+        manifests = [
+            r for r in eligible if r.dataset_key == bundle.MANIFEST
+        ]
+        if manifests:
+            try:
+                return self._run_bundle(
+                    max(manifests, key=auto_publish.record_order),
+                    eligible,
+                    bronze_store,
+                    Path(cache_root) / "bundles",
+                    log,
+                )
+            except Exception as exc:
+                result.failures["bundle"] = f"{type(exc).__name__}: {exc}"
+                return [], result
+        current = [r for r in eligible if not r.dataset_key.startswith(bundle.PREFIX)]
         result.bronze_records = len(current)
         cache_root = Path(cache_root)
         uploads = cache_root / "uploads"

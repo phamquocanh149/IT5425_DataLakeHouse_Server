@@ -204,3 +204,68 @@ def test_publisher_reextracts_when_zip_set_changes(tmp_path, monkeypatch):
     assert (tmp_path / "bronze" / "checkpoint.sqlite").read_bytes() == b"second"
     assert not (tmp_path / "bronze" / "stale.txt").exists()
     assert result.reason.startswith("missing USGS grid/WBD")
+
+
+def test_bundle_roundtrip_waits_for_verified_parts(tmp_path, monkeypatch):
+    import json
+
+    from climate_platform.datasets.usgs import bundle
+
+    monkeypatch.setattr(bundle, "PART_SIZE", 8)
+    names = sorted(
+        bundle.REQUIRED | {"raw/test.json.gz", "normalized/region=01/year=2020/test.parquet"}
+    )
+    payload = b"hello!" * len(names)
+    chunks = [payload[i : i + 8] for i in range(0, len(payload), 8)]
+
+    def entry(data):
+        return {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    inventory = json.dumps(
+        {
+            "version": 1,
+            "files": [{"path": name, **entry(b"hello!")} for name in names],
+            "parts": [entry(chunk) for chunk in chunks],
+        }
+    ).encode()
+
+    def receipt(key, data):
+        record = Record(
+            dataset_key=key,
+            source_date=bundle.DATE,
+            s3_object_key=key,
+            sha256=entry(data)["sha256"],
+            size_bytes=len(data),
+        )
+        record.client_id = "collector"
+        return record
+
+    manifest = receipt(bundle.MANIFEST, inventory)
+    keys = [bundle.part_key(manifest.sha256, i) for i in range(len(chunks))]
+    store = FakeStore({bundle.MANIFEST: inventory, **dict(zip(keys, chunks))})
+    publisher = publish.UsgsPublisher()
+    artifacts, result = publisher.run([manifest], bronze_store=store, cache_root=tmp_path)
+    assert not artifacts and not result.ready and not result.failures
+    assert result.reason == "Waiting for USGS part 0"
+
+    records = [manifest, *(receipt(key, chunk) for key, chunk in zip(keys, chunks))]
+    pipeline = types.ModuleType("climate_platform.datasets.usgs.pipeline")
+    config_values = {}
+
+    def config_from_values(values):
+        config_values.update(values)
+        return values
+
+    pipeline.config_from_values = config_from_values
+    pipeline.run = lambda *args, **kwargs: types.SimpleNamespace(
+        ready=False, reason="fixture stops after restore", failures={}, details={}
+    )
+    manifest_module = types.ModuleType("climate_platform.datasets.usgs.manifest")
+    manifest_module.verified = lambda *args, **kwargs: pytest.fail("No completed run")
+    monkeypatch.setitem(sys.modules, pipeline.__name__, pipeline)
+    monkeypatch.setitem(sys.modules, manifest_module.__name__, manifest_module)
+    _, result = publisher.run(records, bronze_store=store, cache_root=tmp_path)
+    assert result.reason == "fixture stops after restore"
+    assert config_values["regions"] == ("01",)
+    root = tmp_path / "bundles" / manifest.sha256 / "bronze"
+    assert all((root / name).read_bytes() == b"hello!" for name in names)
