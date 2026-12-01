@@ -79,3 +79,10 @@ def medallion_publish(argv=None):
     from climate_platform.modules.processing.publish_worker import main
 
     return main(argv)
+
+
+def datamart_build(argv=None):
+    """``climate-datamart-build``: merge the four Gold layers into the weekly warehouse."""
+    from climate_platform.datamart.cli import main
+
+    return main(argv)
