@@ -8,7 +8,7 @@ RUN pip install --no-cache-dir -r requirements.txt -r requirements-serving.txt \
     && rm -rf /app/build /app/src/*.egg-info \
     && groupadd --gid 10001 climate \
     && useradd --uid 10001 --gid climate --no-create-home climate \
-    && mkdir -p /storage/data_lake /storage/metadata \
+    && mkdir -p /storage/data_lake/serving /storage/metadata \
     && chown -R climate:climate /storage
 COPY scripts ./scripts
 USER 10001:10001

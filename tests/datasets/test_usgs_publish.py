@@ -206,6 +206,32 @@ def test_publisher_reextracts_when_zip_set_changes(tmp_path, monkeypatch):
     assert result.reason.startswith("missing USGS grid/WBD")
 
 
+def test_legacy_non_zip_workspace_keeps_bronze_without_extraction_state(tmp_path, monkeypatch):
+    """Flat (non-zip) USGS uploads must not crash on the zip extraction-state writer."""
+    payload = b"sqlite-bytes"
+    record = Record(
+        s3_object_key="cp",
+        original_filename="checkpoint.sqlite",
+        dataset_key="checkpoint.sqlite",
+        sha256=hashlib.sha256(payload).hexdigest(),
+        size_bytes=len(payload),
+    )
+    store = FakeStore({"cp": payload})
+    publisher = publish.UsgsPublisher()
+    fake_pipeline = types.SimpleNamespace(
+        run=lambda *args, **kwargs: pytest.fail("pipeline should not run without grid/WBD"),
+        _completed_runs=lambda *args, **kwargs: [],
+    )
+    monkeypatch.setitem(sys.modules, "climate_platform.datasets.usgs.pipeline", fake_pipeline)
+
+    artifacts, result = publisher.run([record], bronze_store=store, cache_root=tmp_path)
+
+    assert not artifacts
+    assert result.failures == {}
+    assert (tmp_path / "bronze" / "checkpoint.sqlite").read_bytes() == payload
+    assert result.reason.startswith("missing USGS grid/WBD")
+
+
 def test_bundle_roundtrip_waits_for_verified_parts(tmp_path, monkeypatch):
     import json
 

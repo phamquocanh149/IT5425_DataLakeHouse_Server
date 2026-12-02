@@ -245,11 +245,15 @@ class UsdmPublisher:
                 try:
                     from climate_platform.serving.trigger import maybe_refresh
 
+                    # Serve the built Gold products (weekly ``time,grid,drought`` rows), not the
+                    # ``usdmfinal.csv`` grid reference, matching ``serving.inputs`` resolution.
+                    gold_products = output_root / "gold" / f"source={self.source}"
+                    serving_input = gold_products if gold_products.is_dir() else grid
                     result.details["serving"] = maybe_refresh(
                         "usdm",
-                        fingerprint_paths=[grid],
+                        fingerprint_paths=[serving_input],
                         serving_dir=settings.serving_path,
-                        usdmfinal=str(grid),
+                        usdmfinal=str(serving_input),
                         log=log,
                     )
                 except Exception as exc:

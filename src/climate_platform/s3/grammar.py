@@ -11,7 +11,7 @@ segments (``product=noah``, ``date=2022-05-02``, ``hour=09``, ``week_date=2022-0
 
 The legacy content-addressed ``s3.keys.object_key`` (``dataset=<sha256>``) remains the key
 for the ingestion registry uploads; this grammar is the canonical layout for Bronze raw
-snapshots, Silver/Gold artifacts and the new ``climate-serving`` layer.
+snapshots and Silver/Gold artifacts.
 """
 
 from __future__ import annotations
@@ -146,24 +146,3 @@ def silver_nldas_hourly_key(product, day, hour):
         date=day,
         hour=hour,
     )
-
-
-def serving_nldas_hourly_key(day, hour):
-    """Serving spatial cells: ``nldas/hourly/date=<d>/hour=<HH>/cells.parquet``."""
-    return bronze_key("nldas", "hourly", filename="cells.parquet", date=day, hour=hour)
-
-
-def serving_feed_key(feed_id, table, year):
-    """``feeds/<feed_id>/<table>/year=<YYYY>/data.parquet``."""
-    return build_key(
-        "feeds",
-        _segment(feed_id, "feed_id"),
-        _segment(table, "table"),
-        hive("year", year),
-        filename="data.parquet",
-    )
-
-
-def serving_key(*segments, filename):
-    """Generic serving-layer key (``<segments...>/<filename>``)."""
-    return build_key("serving", *segments, filename=filename)

@@ -1,4 +1,4 @@
-"""Build the ``climate-serving`` layer (catalog, grid, USDM history, NLDAS cells, feeds, alerts).
+"""Build the serving layer (catalog, grid, USDM history, NLDAS cells, feeds, alerts).
 
 Thin entrypoint over :mod:`climate_platform.serving`; the actual aggregation lives in the
 package. Run it on a host with the scientific stack (``requirements-serving.txt`` plus
@@ -15,7 +15,6 @@ Examples::
     python scripts/process_data/serving/build_serving.py feeds
     python scripts/process_data/serving/build_serving.py alerts
     python scripts/process_data/serving/build_serving.py all --adjacency ... --usdmfinal ...
-    python scripts/process_data/serving/build_serving.py publish
 """
 
 from __future__ import annotations
@@ -32,8 +31,7 @@ if _SRC.is_dir() and str(_SRC) not in sys.path:
 
 ALL_FEEDS = ("nldas_hourly", "usdm_weekly", "usgs_daily", "noaa_tele", "noaa_enso")
 # Commands that write into the serving tree and therefore run inside a versioned snapshot.
-# ``hourly-silver`` writes NLDAS Silver and ``publish`` uploads the active tree, so neither
-# is versioned here.
+# ``hourly-silver`` writes NLDAS Silver, so it is not versioned here.
 VERSIONED_COMMANDS = frozenset(
     {"catalog", "grid", "usdm", "nldas-hourly", "feeds", "alerts", "all"}
 )
@@ -259,14 +257,6 @@ def cmd_alerts(args):
     return rules.scan(root=root, feeds=args.feeds.split(",") if args.feeds else None)
 
 
-def cmd_publish(args):
-    from climate_platform.serving.paths import serving_root
-    from climate_platform.serving.publish import publish_tree
-
-    receipts = publish_tree(serving_root(args.output), bucket=args.bucket)
-    return {"published": len(receipts)}
-
-
 def cmd_all(args):
     results = {"catalog": cmd_catalog(args)}
     if args.grid or _default_grid_source().exists():
@@ -277,15 +267,13 @@ def cmd_all(args):
     results["feeds"] = cmd_feeds(args)
     if not args.no_alerts:
         results["alerts"] = cmd_alerts(args)
-    if args.publish:
-        results["publish"] = cmd_publish(args)
     return results
 
 
 def build_parser() -> argparse.ArgumentParser:
     from climate_platform.config import settings
 
-    parser = argparse.ArgumentParser(description="Build the climate-serving layer.")
+    parser = argparse.ArgumentParser(description="Build the serving layer.")
     parser.add_argument(
         "command",
         choices=(
@@ -296,7 +284,6 @@ def build_parser() -> argparse.ArgumentParser:
             "hourly-silver",
             "feeds",
             "alerts",
-            "publish",
             "all",
         ),
     )
@@ -334,8 +321,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--feeds", help="Comma-separated feed ids (default: all)")
     parser.add_argument("--start", help="First date YYYY-MM-DD")
     parser.add_argument("--end", help="Last date YYYY-MM-DD")
-    parser.add_argument("--bucket", help="Override climate-serving bucket")
-    parser.add_argument("--publish", action="store_true", help="Publish to S3 after building")
     parser.add_argument(
         "--no-versioned",
         action="store_true",
@@ -359,7 +344,6 @@ def main(argv=None) -> int:
         "hourly-silver": cmd_hourly_silver,
         "feeds": cmd_feeds,
         "alerts": cmd_alerts,
-        "publish": cmd_publish,
         "all": cmd_all,
     }
     versioned = settings.SERVING_VERSIONING and not args.no_versioned

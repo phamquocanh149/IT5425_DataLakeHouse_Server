@@ -81,6 +81,12 @@ def _nldas_inputs(source_root: Path) -> ServingInputs:
 
 
 def _usdm_inputs(source_root: Path) -> ServingInputs:
+    # The built Gold products (``products/gold/source=usdm/week_date=*/build=*/*.csv``)
+    # carry the weekly ``time,grid,drought`` rows; the ``source/gold/data/usdmfinal.csv``
+    # copy is only the grid reference, so prefer the products and fall back to it.
+    products = source_root / "products" / "gold" / "source=usdm"
+    if products.is_dir() and any(products.glob("week_date=*")):
+        return ServingInputs((products,), {"usdmfinal": products})
     grid = source_root / "source" / "gold" / "data" / "usdmfinal.csv"
     if not grid.is_file():
         return ServingInputs(reason="no USDM grid reference in cache")

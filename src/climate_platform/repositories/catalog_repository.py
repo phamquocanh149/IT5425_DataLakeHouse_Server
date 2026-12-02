@@ -294,7 +294,9 @@ class MetadataManager:
         """
         statement = select(Observation)
         statement = self._scope(statement, source_filter, client_id, sources)
-        statement = statement.order_by(Observation.received_at.desc())
+        # received_at ties are common after bulk ingestion; file_id is the PK, so adding it
+        # as a tiebreaker makes LIMIT/OFFSET pages stable and stops rows overlapping pages.
+        statement = statement.order_by(Observation.received_at.desc(), Observation.file_id.desc())
         if offset:
             statement = statement.offset(offset)
         if limit is not None:

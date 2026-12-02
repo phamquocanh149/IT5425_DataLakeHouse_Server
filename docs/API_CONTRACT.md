@@ -115,9 +115,9 @@ above is not the sole storage representation.
 
 ## Monitoring dashboard API `/api/*` (bucket layout v2)
 
-The dashboard (`TQH-An-Visualize/G7-QLDL/BTL/monitor-ui`) does not read the bucket directly;
-it calls these read-only endpoints. Data comes from the `climate-serving` bucket (mirrored at
-`settings.serving_path` locally); alerts come from the mutable ledger
+The dashboard (`TQH-An-Visualize/G7-QLDL/BTL/monitor-ui`) does not read object storage directly;
+it calls these read-only endpoints. Data comes from the local serving tree (`settings.serving_path`,
+a Docker volume shared with the Dagster workers); alerts come from the mutable ledger
 `metadata/monitor.sqlite3`. State (`status.now`, `stream`) is runtime, never an object.
 
 | Method | Endpoint | Source |

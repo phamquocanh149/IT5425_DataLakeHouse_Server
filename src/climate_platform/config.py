@@ -93,8 +93,6 @@ class Settings(BaseSettings):
     S3_BUCKET_SILVER: str = "climate-silver"
     S3_BUCKET_GOLD: str = "climate-gold"
     S3_BUCKET_WAREHOUSE: str = "climate-warehouse"
-    # Precomputed read-optimised layer for the monitoring dashboard contract (``/api/*``).
-    S3_BUCKET_SERVING: str = "climate-serving"
     S3_ACCESS_KEY: str = ""
     S3_SECRET_KEY: str = ""
     MEDALLION_S3_ACCESS_KEY: str = ""
@@ -237,7 +235,7 @@ class Settings(BaseSettings):
 
     @property
     def serving_path(self) -> Path:
-        """Local working copy of the ``climate-serving`` read-optimised layer."""
+        """Local read-optimised serving layer for the monitoring dashboard (``/api/*``)."""
         return self.local_data_dir / "serving"
 
     @property

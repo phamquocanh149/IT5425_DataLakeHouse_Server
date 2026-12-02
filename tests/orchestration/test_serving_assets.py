@@ -111,6 +111,29 @@ def test_resolve_usdm_inputs(tmp_path):
     assert resolved.refresh_kwargs == {"usdmfinal": grid}
 
 
+def test_resolve_usdm_inputs_prefers_built_gold_products(tmp_path):
+    cache = tmp_path / "cache"
+    _write(cache / "usdm" / "source" / "gold" / "data" / "usdmfinal.csv", b"grid\n")
+    product = _write(
+        cache
+        / "usdm"
+        / "products"
+        / "gold"
+        / "source=usdm"
+        / "week_date=2022-05-03"
+        / "build=abc"
+        / "out.csv",
+        b"time,grid,lon,lat,drought\n",
+    )
+    products_root = product.parents[2]
+
+    resolved = serving_inputs.resolve("usdm", cache)
+
+    assert resolved.ready
+    assert resolved.fingerprint_paths == (products_root,)
+    assert resolved.refresh_kwargs == {"usdmfinal": products_root}
+
+
 def test_resolve_usgs_inputs_picks_latest_completed_runs(tmp_path):
     cache = tmp_path / "cache"
     silver_root = cache / "usgs" / "silver"

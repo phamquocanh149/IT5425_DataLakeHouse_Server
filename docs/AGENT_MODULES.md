@@ -232,13 +232,13 @@ Thiết kế ở [`.agents/plans/BUCKET_DESIGN.MD`](../.agents/plans/BUCKET_DESI
 chuyển nhóm ở [`docs/BUCKET_LAYOUT_V2.md`](BUCKET_LAYOUT_V2.md). Vị trí code mới:
 
 - `s3/grammar.py` — grammar key time-partitioned/product-aware (`bronze_key`, `manifest_key`,
-  `silver_nldas_hourly_key`, `serving_feed_key`, ...) cho artifact Silver/Gold/Serving. Raw
-  ingestion `/upload` vẫn dùng `s3/keys.py::object_key` (contract cũ).
+  `silver_nldas_hourly_key`, ...) cho artifact Silver/Gold. Raw ingestion `/upload` vẫn dùng
+  `s3/keys.py::object_key` (contract cũ).
 - `serving/` — precompute đọc tối ưu: `catalog` (JSON mirror `config.js`: datasets→feeds→features,
   regions id chuẩn), `grid` (+adjacency, state/region/corn từ US-states GeoJSON khi có shapely),
   `feeds` (slots/features/zones + manifest), `observations` (Silver/Gold → dạng long),
   `usdm` (history, `order` theo grid canonical), `nldas_hourly` (cells + manifest), `manifest`,
-  `publish`, `parquet_io` (lazy pandas/pyarrow).
+  `parquet_io` (lazy pandas/pyarrow); ghi ra volume local, không còn publish lên S3.
 - `modules/monitor/` — router `/api/*` (catalog/batches/status/spatial/usdm/outlook/alerts/stream);
   `controller` + `service` (đọc serving, map cell/gage/outlook camelCase) + `alerts`
   (ledger ORM, contract fields trong `meta_json`) + `rules` (14 luật) + `events` (SSE bus).
@@ -246,10 +246,10 @@ chuyển nhóm ở [`docs/BUCKET_LAYOUT_V2.md`](BUCKET_LAYOUT_V2.md). Vị trí 
 - `datasets/nldas/hourly.py` — Bronze `.nc` → Silver hourly (tái dùng `silver.read_hour`).
 - `common/batch_fields.py` — suy ra `product/observation_time/slot` ở ingest (registry batch lookup).
 - `scripts/process_data/serving/build_serving.py` — CLI: `catalog`, `grid`, `hourly-silver`,
-  `usdm`, `nldas-hourly`, `feeds`, `alerts`, `publish`, `all`.
-- `config.py` — `S3_BUCKET_SERVING`, `ENABLE_MONITOR`, `MONITOR_CADENCE_SECONDS`, `serving_path`.
+  `usdm`, `nldas-hourly`, `feeds`, `alerts`, `all`.
+- `config.py` — `ENABLE_MONITOR`, `MONITOR_CADENCE_SECONDS`, `serving_path` (local serving tree).
 - `requirements-serving.txt` — pandas/pyarrow cho image API (nếu không, endpoint Parquet trả 503).
-- `scripts/ops/minio-init.sh` + `compose.yaml` — bucket `climate-serving`, policy, volume `serving`.
+- `scripts/ops/minio-init.sh` + `compose.yaml` — 4 bucket medallion + volume `serving` (local).
 
 Test: `tests/serving/` (grammar/catalog/observations/builder khi có pandas), `tests/monitor/`
 (ledger + rules + HTTP `/api/*` + service fallback). Alert engine 14 luật và nối

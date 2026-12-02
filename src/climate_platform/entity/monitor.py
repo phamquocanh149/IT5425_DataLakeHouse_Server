@@ -1,7 +1,7 @@
 """ORM entities for monitoring dashboard operational state (``metadata/monitor.sqlite3``).
 
-Alerts are mutable runtime state, deliberately separate from the read-mostly serving bucket
-(see BUCKET_DESIGN.MD principle 7). The dashboard ``/api/alerts`` contract owns this table.
+Alerts are mutable runtime state, deliberately separate from the read-mostly serving layer.
+The dashboard ``/api/alerts`` contract owns this table.
 """
 
 from __future__ import annotations

@@ -41,7 +41,6 @@ def main():
         S3_BUCKET_SILVER=project + "-silver",
         S3_BUCKET_GOLD=project + "-gold",
         S3_BUCKET_WAREHOUSE=project + "-warehouse",
-        S3_BUCKET_SERVING=project + "-serving",
     )
     scratch = ROOT / ".smoke"
     scratch.mkdir(exist_ok=True)

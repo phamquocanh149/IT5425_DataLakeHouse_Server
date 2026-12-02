@@ -296,6 +296,9 @@ class UsgsPublisher:
         silver_root = cache_root / "silver"
         gold_root = cache_root / "gold"
         cache_root.mkdir(parents=True, exist_ok=True)
+        # Non-zip records land flat in ``bronze_root`` and never touch ``uploads``; the
+        # extraction-state writer below still needs the directory to exist.
+        uploads.mkdir(parents=True, exist_ok=True)
 
         def target_for(record):
             return _target_for(uploads, bronze_root, record)
@@ -319,7 +322,7 @@ class UsgsPublisher:
                     previous = json.loads(state_file.read_text(encoding="utf-8"))
                 except ValueError:
                     previous = {}
-            if state != previous or (not state_file.is_file() and not state):
+            if state != previous:
                 if bronze_root.is_symlink():
                     bronze_root.unlink()
                 elif bronze_root.exists():

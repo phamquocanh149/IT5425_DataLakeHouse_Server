@@ -67,7 +67,7 @@ File này chỉ giữ **rules/convention** để làm việc trong repo. Plan, r
   │   ├── cli.py                 # Console entry points
   │   ├── common/                # Cross-cutting: errors, middleware, pipes, interceptors, clock, console
   │   ├── medallion/             # Chuẩn phân tầng Bronze→Silver→Gold: contracts/paths/io/lock/publisher/gate/runner + transport/ (export→bundle→upload→restore)
-  │   ├── serving/               # Precompute đọc tối ưu cho dashboard: catalog/grid/feeds/usdm/hourly cells/publish (climate-serving)
+  │   ├── serving/               # Precompute đọc tối ưu cho dashboard: catalog/grid/feeds/usdm/hourly cells (local volume)
   │   ├── datamart/              # Gold→warehouse tuần: spec/readers/merge/pipeline/cache/publish (climate-warehouse)
   │   ├── orchestration/         # Dagster code location: medallion + serving + warehouse assets/jobs/schedules
   │   ├── modules/               # Feature modules (controller/service/repository/dto)

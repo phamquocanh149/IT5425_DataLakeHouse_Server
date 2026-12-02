@@ -48,6 +48,23 @@ def test_usdm_history_maps_levels_and_order(tmp_path):
     assert latest[0]["order"] == 0 and latest[1]["order"] == 1
 
 
+def test_usdm_history_reads_built_gold_product_tree(tmp_path):
+    product_root = tmp_path / "products" / "gold" / "source=usdm"
+    for week, level in (("2022-05-03", "D2"), ("2022-05-10", "D4")):
+        row = product_root / f"week_date={week}" / "build=abc" / "out.csv"
+        row.parent.mkdir(parents=True, exist_ok=True)
+        row.write_text(
+            f"time,grid,lon,lat,drought\n{week.replace('-', '')},C0,-120,45,{level}\n",
+            encoding="utf-8",
+        )
+
+    report = build_usdm_history(product_root, tmp_path / "serving")
+
+    assert report["weeks"] == 2
+    rows = parquet_io.read_rows_glob(tmp_path / "serving" / "usdm" / "history")
+    assert sorted(row["level"] for row in rows) == [3, 5]
+
+
 def test_level_of_rejects_unknown():
     assert level_of("D0") == 1 and level_of("0") == 0
     with pytest.raises(ValueError):

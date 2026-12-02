@@ -13,8 +13,6 @@ require "$S3_ACCESS_KEY" S3_ACCESS_KEY
 require "$S3_SECRET_KEY" S3_SECRET_KEY
 require "$MEDALLION_S3_ACCESS_KEY" MEDALLION_S3_ACCESS_KEY
 require "$MEDALLION_S3_SECRET_KEY" MEDALLION_S3_SECRET_KEY
-# Serving bucket is optional in older .env files; default it here so policy JSON stays valid.
-S3_BUCKET_SERVING="${S3_BUCKET_SERVING:-climate-serving}"
 test "$S3_ACCESS_KEY" != "$MINIO_ROOT_USER"
 test "$MEDALLION_S3_ACCESS_KEY" != "$MINIO_ROOT_USER"
 test "$MEDALLION_S3_ACCESS_KEY" != "$S3_ACCESS_KEY"
@@ -23,7 +21,7 @@ if [ "$MEDALLION_S3_SECRET_KEY" = "$MINIO_ROOT_PASSWORD" ]; then
   exit 1
 fi
 # Names are embedded into policy JSON; restrict them before interpolation.
-for bucket in "$S3_BUCKET_BRONZE" "$S3_BUCKET_SILVER" "$S3_BUCKET_GOLD" "$S3_BUCKET_WAREHOUSE" "$S3_BUCKET_SERVING"; do
+for bucket in "$S3_BUCKET_BRONZE" "$S3_BUCKET_SILVER" "$S3_BUCKET_GOLD" "$S3_BUCKET_WAREHOUSE"; do
   case "$bucket" in ''|*[!a-z0-9-]*) echo 'Invalid bucket name' >&2; exit 1;; esac
   test "${#bucket}" -ge 3 && test "${#bucket}" -le 63
 done
@@ -35,7 +33,7 @@ if [ "${#MEDALLION_S3_SECRET_KEY}" -lt 8 ] || [ "${#MEDALLION_S3_SECRET_KEY}" -g
 fi
 mc alias set lake http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
 mc ready lake
-for bucket in "$S3_BUCKET_BRONZE" "$S3_BUCKET_SILVER" "$S3_BUCKET_GOLD" "$S3_BUCKET_WAREHOUSE" "$S3_BUCKET_SERVING"; do
+for bucket in "$S3_BUCKET_BRONZE" "$S3_BUCKET_SILVER" "$S3_BUCKET_GOLD" "$S3_BUCKET_WAREHOUSE"; do
   mc mb --ignore-existing "lake/$bucket"
   mc anonymous set none "lake/$bucket"
   mc version enable "lake/$bucket"
@@ -51,8 +49,8 @@ cat > /tmp/medallion-policy.json <<EOF
  {"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::$S3_BUCKET_BRONZE"]},
  {"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::$S3_BUCKET_BRONZE/source=*/*"]},
  {"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::$S3_BUCKET_BRONZE/source=usdm/*"]},
- {"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::$S3_BUCKET_SILVER","arn:aws:s3:::$S3_BUCKET_GOLD","arn:aws:s3:::$S3_BUCKET_WAREHOUSE","arn:aws:s3:::$S3_BUCKET_SERVING"]},
- {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":["arn:aws:s3:::$S3_BUCKET_SILVER/*","arn:aws:s3:::$S3_BUCKET_GOLD/*","arn:aws:s3:::$S3_BUCKET_WAREHOUSE/*","arn:aws:s3:::$S3_BUCKET_SERVING/*"]}
+ {"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::$S3_BUCKET_SILVER","arn:aws:s3:::$S3_BUCKET_GOLD","arn:aws:s3:::$S3_BUCKET_WAREHOUSE"]},
+ {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":["arn:aws:s3:::$S3_BUCKET_SILVER/*","arn:aws:s3:::$S3_BUCKET_GOLD/*","arn:aws:s3:::$S3_BUCKET_WAREHOUSE/*"]}
 ]}
 EOF
 # Reconcile users and policies so a credential or bucket-name change takes effect.
@@ -72,4 +70,4 @@ mc admin user add lake "$S3_ACCESS_KEY" "$S3_SECRET_KEY" >/dev/null
 mc admin user add lake "$MEDALLION_S3_ACCESS_KEY" "$MEDALLION_S3_SECRET_KEY" >/dev/null
 mc admin policy attach lake climate-bronze-ingestion --user "$S3_ACCESS_KEY"
 mc admin policy attach lake climate-medallion-publish-v2 --user "$MEDALLION_S3_ACCESS_KEY"
-echo 'Five private versioned buckets (incl. climate-serving), Bronze ingestion and medallion publish identities ready'
+echo 'Four private versioned buckets, Bronze ingestion and medallion publish identities ready'

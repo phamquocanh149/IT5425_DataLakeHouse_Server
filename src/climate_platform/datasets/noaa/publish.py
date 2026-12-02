@@ -47,12 +47,16 @@ def _latest_complete_snapshot(bronze_root):
     return None
 
 
-def _calendar_path(configured=None):
+def _calendar_path(configured=None, snapshot_dir=None):
     if configured:
         return Path(configured)
     value = os.environ.get("NOAA_WEEK_DATES_CSV")
     if value:
         return Path(value)
+    if snapshot_dir is not None:
+        bundled = Path(snapshot_dir) / "usdm_week_dates.csv"
+        if bundled.is_file():
+            return bundled
     from climate_platform.datasets.noaa import paths as noaa_paths
 
     return noaa_paths.default_week_dates_csv()
@@ -104,7 +108,6 @@ class NoaaPublisher:
         silver_root = cache_root / "silver"
         gold_root = cache_root / "gold"
         cache_root.mkdir(parents=True, exist_ok=True)
-        calendar = _calendar_path(self.week_dates_csv)
 
         with medallion_lock(
             cache_root / "publish.lock", f"NOAA publisher already running ({cache_root})"
@@ -152,6 +155,7 @@ class NoaaPublisher:
                 )
                 return [], result
 
+            calendar = _calendar_path(self.week_dates_csv, snapshot)
             context = pipeline.default_context(
                 bronze_root=bronze_root,
                 silver_root=silver_root,

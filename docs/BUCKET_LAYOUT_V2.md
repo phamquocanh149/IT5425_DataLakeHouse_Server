@@ -1,9 +1,14 @@
 # Hướng dẫn chuyển sang Bucket Layout v2 (climate-serving)
 
+> **DEPRECATED (2026-12-02):** bucket S3 `climate-serving` đã được gỡ bỏ. Tầng serving chỉ còn
+> tồn tại ở volume local `settings.serving_path` (API + Dagster worker dùng chung); không còn
+> `S3_BUCKET_SERVING`, `minio-init` chỉ tạo 4 bucket medallion, và `build_serving.py` không còn
+> subcommand `publish`. Các mục nói về bucket serving/publish bên dưới chỉ còn giá trị lịch sử;
+> phần layout key và tầng NLDAS hourly vẫn đúng.
+
 Tài liệu này hướng dẫn thành viên trong nhóm chuyển từ layout bucket cũ (v1) sang layout
-đã thiết kế trong `.agents/plans/BUCKET_DESIGN.MD`, gồm: **bucket mới `climate-serving`**,
-**layout key theo thời gian + product**, **tầng NLDAS hourly**, và **Monitoring API `/api/*`**
-phục vụ dashboard `monitor-ui`.
+đã thiết kế trong `.agents/plans/BUCKET_DESIGN.MD`, gồm: **layout key theo thời gian + product**,
+**tầng NLDAS hourly**, và **Monitoring API `/api/*`** phục vụ dashboard `monitor-ui`.
 
 > Phạm vi: môi trường **dev/test tái tạo được từ nguồn**. Cách chuyển là **reset sạch**
 > (xóa volume → dựng lại → ingest/build lại), **không migration/backfill**, đúng như

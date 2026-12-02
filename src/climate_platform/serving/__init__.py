@@ -1,4 +1,4 @@
-"""``climate-serving`` — precomputed, read-optimised tables for the monitoring dashboard.
+"""Local serving layer — precomputed, read-optimised tables for the monitoring dashboard.
 
 The serving layer answers ``/api/*`` with small Parquet/JSON reads and never opens a raw
 ``.nc`` file at request time. Builders here are offline/worker-side; they import the

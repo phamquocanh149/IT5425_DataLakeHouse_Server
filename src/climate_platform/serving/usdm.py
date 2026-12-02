@@ -21,6 +21,32 @@ def level_of(label) -> int:
     return LEVEL_MAP[key]
 
 
+def _gold_csvs(product_root):
+    """One ``week_date=*/build=*/*.csv`` per week; the newest build wins."""
+    paths = {}
+    for week_dir in sorted(Path(product_root).glob("week_date=*")):
+        files = sorted(week_dir.glob("build=*/*.csv"))
+        if files:
+            paths[week_dir.name] = max(
+                files, key=lambda path: (path.stat().st_mtime_ns, path.as_posix())
+            )
+    return [paths[name] for name in sorted(paths)]
+
+
+def _read_gold(source):
+    """Read the combined history: a single CSV, or the built ``products/gold`` tree."""
+    pd = _require_pandas()
+    source = Path(source)
+    if source.is_dir():
+        paths = _gold_csvs(source)
+        if not paths:
+            raise FileNotFoundError(f"USDM Gold has no weekly CSV products: {source}")
+        return pd.concat([pd.read_csv(path) for path in paths], ignore_index=True)
+    if not source.exists():
+        raise FileNotFoundError(f"USDM grid CSV not found: {source}")
+    return pd.read_csv(source)
+
+
 def build_usdm_history(
     usdmfinal_csv: str | Path,
     output_root: str | Path,
@@ -28,12 +54,9 @@ def build_usdm_history(
     cell_order=None,
     years=None,
 ) -> dict:
-    """Build per-year USDM history Parquet from the rasterised ``usdmfinal.csv``."""
+    """Build per-year USDM history Parquet from a combined CSV or the Gold product tree."""
     pd = _require_pandas()
-    source = Path(usdmfinal_csv)
-    if not source.exists():
-        raise FileNotFoundError(f"USDM grid CSV not found: {source}")
-    frame = pd.read_csv(source)
+    frame = _read_gold(usdmfinal_csv)
     required = {"time", "grid", "drought"}
     if not required <= set(frame.columns):
         raise ValueError(f"USDM grid CSV missing columns: {sorted(required - set(frame.columns))}")

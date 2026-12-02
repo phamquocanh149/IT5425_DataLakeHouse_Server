@@ -1,6 +1,6 @@
 # Parquet stack for the Monitoring API /api/* (serving layer reads).
 # The lean API image installs this file so /api/batches|status|spatial|usdm/history|outlook
-# can read climate-serving Parquet instead of returning 503 (BUCKET_DESIGN.MD 15.1).
+# can read serving-layer Parquet instead of returning 503.
 # Pins mirror requirements-gis.txt to keep one pandas/pyarrow version across images.
 # The API image runs Python 3.11, so numpy must stay on the 2.4.x line
 # (numpy 2.5.x requires Python >=3.12); GIS/worker images still use 2.5.3.

@@ -97,3 +97,29 @@ def test_missing_calendar_returns_clear_reason(tmp_path, monkeypatch):
     assert captured["week_dates_csv"] == calendar
     assert artifacts == []
     assert "missing NOAA week calendar" in result.reason
+
+
+def test_bundled_calendar_is_used_when_not_configured(tmp_path, monkeypatch):
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    bundled = snapshot / "usdm_week_dates.csv"
+    bundled.write_text("week_date\n2020-01-07\n", encoding="utf-8")
+    captured = {}
+
+    def context(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    report = RunReport(source="noaa", ready=True, details={"calendar_ok": True})
+    monkeypatch.delenv("NOAA_WEEK_DATES_CSV", raising=False)
+    monkeypatch.setattr(publish.pipeline, "default_context", context)
+    monkeypatch.setattr(publish.pipeline, "run", lambda ctx, log: report)
+    monkeypatch.setattr(publish, "_latest_complete_snapshot", lambda root: snapshot)
+
+    artifacts, result = publish.NoaaPublisher().run(
+        [], bronze_store=FakeStore({}), cache_root=tmp_path
+    )
+
+    assert captured["week_dates_csv"] == bundled
+    assert artifacts == []
+    assert result.failures == {}

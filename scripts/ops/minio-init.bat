@@ -1,12 +1,15 @@
 @echo off
 rem ---------------------------------------------------------------------------
-rem Windows wrapper for scripts/ops/minio-init.sh.
+rem Windows entry point for MinIO provisioning.
 rem
-rem The .sh file is NOT run on the host: Compose mounts it read-only into the
-rem Linux `mc` (MinIO client) container and runs it with /bin/sh. That is why a
-rem native port is not needed. This wrapper (re)runs the same provisioning from
-rem Windows by delegating to Docker Compose, so it also works with Docker
-rem Desktop on Windows and with Git Bash without MSYS path conversion issues.
+rem The provisioning logic is scripts/ops/minio-init.sh. Compose mounts it
+rem read-only into the Linux `mc` (MinIO client) container and runs it with
+rem /bin/sh, so it is never run natively on the host. This wrapper does not
+rem re-implement the mc commands either.
+rem
+rem It delegates to scripts/ops/minio-init.ps1 (same checks as the .sh, then
+rem `docker compose run --rm minio-init`) so both Windows entry points share one
+rem implementation. Works from cmd.exe and Git Bash without MSYS path rewrites.
 rem
 rem Usage (from anywhere):
 rem     scripts\ops\minio-init.bat
@@ -15,39 +18,14 @@ rem Requires: Docker Desktop with Linux containers and Docker Compose v2.
 rem ---------------------------------------------------------------------------
 setlocal enableextensions
 
-rem %~dp0 ends with a backslash; go up two levels to the repository root.
-set "ROOT=%~dp0..\.."
-pushd "%ROOT%" >nul 2>nul
+where powershell >nul 2>nul
 if errorlevel 1 (
-    echo [minio-init] Cannot enter repository root: %ROOT% 1>&2
+    echo [minio-init] Windows PowerShell is required but was not found. 1>&2
     endlocal
     exit /b 1
 )
 
-where docker >nul 2>nul
-if errorlevel 1 (
-    echo [minio-init] Docker is required ^(Docker Desktop with Linux containers^). 1>&2
-    popd
-    endlocal
-    exit /b 1
-)
-
-docker compose version >nul 2>nul
-if errorlevel 1 (
-    echo [minio-init] Docker Compose v2 is required. Run: docker compose version 1>&2
-    popd
-    endlocal
-    exit /b 1
-)
-
-if not exist ".env" if exist ".env.example" (
-    echo [minio-init] No .env found. Copy .env.example to .env and set MINIO_ROOT_USER, 1>&2
-    echo [minio-init] MINIO_ROOT_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY and MEDALLION_S3_SECRET_KEY. 1>&2
-)
-
-echo [minio-init] Running: docker compose run --rm minio-init
-docker compose run --rm minio-init
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0minio-init.ps1" %*
 set "CODE=%ERRORLEVEL%"
 
-popd
 endlocal & exit /b %CODE%

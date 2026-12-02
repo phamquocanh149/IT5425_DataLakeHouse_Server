@@ -50,18 +50,18 @@ powershell -File scripts\ops\minio-init.ps1
 can be rewritten by MSYS path conversion; prefix the command with `MSYS_NO_PATHCONV=1` or use
 the `.bat`/`.ps1` wrappers above.
 
-The initializer is idempotent. All five buckets (Bronze, Silver, Gold, Warehouse, **Serving**)
+The initializer is idempotent. All four buckets (Bronze, Silver, Gold, Warehouse)
 are private and versioned. The dedicated ingestion identity can list Bronze and GET/PUT only
 the four supported source prefixes; it cannot delete raw or access Silver/Gold/Warehouse. The
-medallion identity reads Bronze and GET/PUTs Silver/Gold/**Serving**. Root credentials are not
+medallion identity reads Bronze and GET/PUTs Silver/Gold/Warehouse. Root credentials are not
 passed to FastAPI. Versioning is defense in depth, not Object Lock: administrators can still
 alter objects. The adapter uses conditional PUT (If-None-Match: *) to prevent overwrite.
 
-`climate-serving` holds the precomputed dashboard tables (`catalog/`, `grid/`, `feeds/*`,
-`nldas/hourly/`, `usdm/history/`, `usgs/stations/`). Publish it from a host with the medallion
-identity (`MEDALLION_S3_*`), e.g. `python scripts/process_data/serving/build_serving.py publish`,
-not from the lean `api` container. For the dev/test reset-sạch flow see
-[BUCKET_LAYOUT_V2.md](BUCKET_LAYOUT_V2.md) mục 4; never `docker compose down -v`.
+The precomputed dashboard tables (`catalog/`, `grid/`, `feeds/*`, `nldas/hourly/`,
+`usdm/history/`, `usgs/stations/`) live in the local serving volume (`settings.serving_path`),
+shared between the API and the Dagster workers; `/api/*` reads that tree directly and needs no
+S3 serving bucket. Build it with `python scripts/process_data/serving/build_serving.py all`.
+Never `docker compose down -v`.
 
 ## Migration
 

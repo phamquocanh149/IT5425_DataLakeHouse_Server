@@ -1,8 +1,7 @@
 """Local filesystem paths for the serving layer.
 
-The local tree mirrors the ``climate-serving`` S3 keys (minus the bucket), so publishing is
-a straight relative-path upload and the dashboard API can read either the local working copy
-or a synced tree with identical layout.
+The dashboard API's read source is this local tree (a Docker volume shared between the API and
+the Dagster workers); the paths below mirror the relative layout under the serving root.
 
 Versioned layout (default): builders write an immutable snapshot under
 ``<base>/versions/<build_id>`` and flip ``<base>/current`` (a symlink) atomically, so readers

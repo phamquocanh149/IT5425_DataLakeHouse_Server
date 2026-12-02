@@ -157,9 +157,11 @@ powershell -File scripts\ops\minio-init.ps1
 ```
 
 `scripts/ops/minio-init.sh` **không** chạy trực tiếp trên host: Compose mount nó read-only vào
-container `mc` (Linux) và chạy bằng `/bin/sh`. Hai file `.bat`/`.ps1` ở trên chỉ gọi lại đúng
-dịch vụ `minio-init` qua Docker Compose, nên chạy được trên Windows và cả trong Git Bash (không
-bị MSYS đổi đường dẫn `/bin/sh`).
+container `mc` (Linux) và chạy bằng `/bin/sh`. Đây là nguồn logic duy nhất. `minio-init.ps1`
+kiểm tra trước đúng các biến/điều kiện như `.sh` (đọc OS env rồi đến `.env`), sau đó gọi lại
+đúng dịch vụ `minio-init` qua Docker Compose; `minio-init.bat` chỉ gọi lại `.ps1`. Vì vậy cả hai
+chạy được trên Windows và trong Git Bash (không bị MSYS đổi đường dẫn `/bin/sh`), và không lặp
+lại lệnh `mc` nên không lệch với `.sh`.
 
 ## 4. Kết nối hai máy bằng VS Code Dev Tunnels
 

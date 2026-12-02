@@ -1,6 +1,6 @@
 """Read-only service backing the monitoring dashboard ``/api/*`` contract.
 
-Reads the ``climate-serving`` layer (local working copy or synced tree) and shapes it to the
+Reads the local serving layer (a Docker volume shared with the Dagster workers) and shapes it to the
 dashboard contract (``monitor-ui/README.md``): camelCase cell/gage fields, ``Batch`` objects
 with ``features``/``byZone``/``flags``, ``{now, running, nextSlot}`` status, and a multi-hour
 region outlook. Parquet access is lazy: if the optional scientific stack is missing the read
