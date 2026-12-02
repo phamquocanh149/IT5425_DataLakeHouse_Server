@@ -60,7 +60,9 @@ N?u dataset thu?c identity kh?c, tr? 403, kh?ng tr? metadata qua ???ng duplicate
 
 `GET /uploads`: X-API-Key, optional query source; response list metadata gi? ??nh d?ng
 c?. Collector ch? xem c?a m?nh v? ngu?n ???c cho ph?p; Admin xem t?t c?, g?m MISSING,
-CORRUPT sau reconciliation. Ch?a c? pagination; l?u ? khi m? r?ng volume.
+CORRUPT sau reconciliation. H? tr? ph?n trang b?ng `?limit=` (1-500) v? `?offset=` (>=0),
+s?p x?p m?i nh?t tr??c. B? `limit` th? tr? to?n b? danh s?ch nh? tr??c (t??ng th?ch
+ng??c). T?ng s? b?n ghi kh?p b? l?c lu?n tr? trong header `X-Total-Count`.
 
 ## Errors v? retry
 
@@ -110,3 +112,53 @@ S3 metadata includes nullable s3_bucket, s3_object_key and s3_version_id. For ne
 S3 uploads stored_path is an s3:// URI; migrated legacy records can keep a local
 stored_path with separate S3 mapping. The local path in the historical example
 above is not the sole storage representation.
+
+## Monitoring dashboard API `/api/*` (bucket layout v2)
+
+The dashboard (`TQH-An-Visualize/G7-QLDL/BTL/monitor-ui`) does not read the bucket directly;
+it calls these read-only endpoints. Data comes from the `climate-serving` bucket (mirrored at
+`settings.serving_path` locally); alerts come from the mutable ledger
+`metadata/monitor.sqlite3`. State (`status.now`, `stream`) is runtime, never an object.
+
+| Method | Endpoint | Source |
+|---|---|---|
+| GET | `/api/catalog` | `serving/catalog/<v>/catalog.json` (nested `datasets[].feeds[].features`, `regions`, `levels`, `zones`) |
+| GET | `/api/batches?feedId=&from=&to=&limit=` | `serving/feeds/<feed>/{slots,features,zones}`; omit `feedId` for every feed (`limit` per feed) |
+| GET | `/api/status` | latest slot per feed + cadence (`{now, feeds, running, nextSlot}`) |
+| GET | `/api/spatial?at=` | `serving/nldas/hourly/date=/hour=/cells.parquet` + `serving/usgs/stations` |
+| GET | `/api/usdm/history?weeks=` | `serving/usdm/history/year=*` (`[{slot, weekDate, levels}]`) |
+| GET | `/api/regions/{id}/outlook` | last N hourly serving cells |
+| GET | `/api/alerts?status=` | `metadata/monitor.sqlite3` |
+| POST | `/api/alerts` | create an alert (ledger) |
+| POST | `/api/alerts/{id}/ack` | set status `ack` |
+| POST | `/api/alerts/{id}/resolve` body `{note}` | set status `resolved` + note |
+| GET (SSE) | `/api/stream` | `data: {"type": "tick|alert|alertUpdate", ...}` |
+
+`/api/*` is enabled when `ENABLE_MONITOR=True` (default). It is not behind the ingestion
+API-key middleware; keep the loopback binding / edge TLS as for the rest of the deployment.
+`MONITOR_CORS_ORIGIN_REGEX` (default loopback `http(s)://localhost|127.0.0.1`, any port)
+lets the static `monitor-ui` call `/api/*` cross-origin; set it empty to disable CORS.
+
+**Parquet dependency.** `/api/batches|status|spatial|usdm/history|outlook` read Parquet and
+require `pandas`+`pyarrow`; the API image installs `requirements-serving.txt` so they do not
+return 503. `/api/catalog` (JSON) and `/api/alerts` (SQLite) work with the lean stack.
+
+**Errors.** A missing Parquet stack degrades to HTTP **503** (not a crash). Unknown alert ids
+return **404**; invalid alert transitions/payloads return **400**.
+
+### Batch/alert shape
+
+`Batch.features[featureId] = {mean, mu, sd, nullRate, z, min, max, byZone, hotCells}`;
+`byZone[zoneId] = [value, expected, sd]`. Alerts expose `type`, `runbookId`, `severity`,
+`datasetId`, `feedId`, `featureId`, `region`, `slot`, `lastSlot`, `batchIds`, `count`,
+`firstAt`, `lastAt`, `message`, `detail`, `status`, `note`. The 14 detection rules
+(`MISSING_BATCH`, `LATE_BATCH`, `LOW_COMPLETENESS`, `REGION_OUTAGE`, `NULL_SPIKE`,
+`OUT_OF_RANGE`, `OUTLIER`, `UNIT_SHIFT`, `FLATLINE`, `DUPLICATE_BATCH`, `SCHEMA_DRIFT`,
+`DERIVED_MISMATCH`, `LABEL_JUMP`, `EARLY_WARNING`) live in
+`src/climate_platform/modules/monitor/rules.py`.
+
+### Building serving
+
+See `docs/BUCKET_LAYOUT_V2.md`. `scripts/process_data/serving/build_serving.py` subcommands:
+`catalog`, `grid`, `hourly-silver`, `usdm`, `nldas-hourly`, `feeds`, `alerts`, `publish`,
+`all`.

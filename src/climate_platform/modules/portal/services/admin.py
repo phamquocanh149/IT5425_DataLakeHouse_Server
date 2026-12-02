@@ -66,6 +66,11 @@ class AdminService:
             if row is None:
                 raise PortalError(404, "RESOURCE_NOT_FOUND")
             self._precondition(ctx, row)
+            if row["role"] == "Admin" and (body.role != "Admin" or not body.enabled):
+                # Never remove the last enabled administrator: doing so would lock every
+                # operator out of the admin surface.
+                if self.store.users.count_enabled_admins(db, exclude=target) == 0:
+                    raise PortalError(409, "LAST_ADMIN")
             self.store.users.set_role_enabled(db, target, body.role, body.enabled)
             if not body.enabled:
                 # Disabling an account also revokes its live sessions.
@@ -97,6 +102,9 @@ class AdminService:
         return paginate(self.store, user_id, ctx, rows, "admin")
 
     def set_grant(self, actor, ctx, target, did, layer, body):
+        if target == actor:
+            # No self-escalation: an administrator must not widen their own data access.
+            raise PortalError(403, "ACTION_FORBIDDEN")
         if (
             layer not in LAYERS
             or not body.actions

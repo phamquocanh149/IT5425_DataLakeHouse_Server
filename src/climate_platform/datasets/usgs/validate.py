@@ -20,7 +20,7 @@ from climate_platform.medallion.io import write_json_atomic
 
 
 def validate(config):
-    store = Store(config)
+    store = Store(config, read_only=True)
     station_stats, errors, region_stats = {}, [], {}
     try:
         jobs = [dict(r) for r in store.db.execute("SELECT * FROM jobs ORDER BY site,year")]

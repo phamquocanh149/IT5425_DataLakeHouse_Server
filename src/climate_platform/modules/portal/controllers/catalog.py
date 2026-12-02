@@ -1,8 +1,9 @@
 """Portal catalog routes (thin: delegate to :class:`CatalogService`)."""
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
 from climate_platform.common.pipes import request_ctx
+from climate_platform.modules.authorization.guards.require_grant import require_grant
 
 
 def catalog_controller(service):
@@ -23,19 +24,19 @@ def catalog_controller(service):
     def overview(request: Request):
         return service.overview(uid(request), request_ctx(request))
 
-    @router.get("/datasets/{did}")
+    @router.get("/datasets/{did}", dependencies=[Depends(require_grant())])
     def dataset(request: Request, did: str):
         return service.dataset(uid(request), request_ctx(request), did)
 
-    @router.get("/datasets/{did}/weeks")
+    @router.get("/datasets/{did}/weeks", dependencies=[Depends(require_grant())])
     def weeks(request: Request, did: str):
         return service.weeks(uid(request), request_ctx(request), did)
 
-    @router.get("/datasets/{did}/weeks/{week}/versions")
+    @router.get("/datasets/{did}/weeks/{week}/versions", dependencies=[Depends(require_grant())])
     def versions(request: Request, did: str, week: str):
         return service.versions(uid(request), request_ctx(request), did, week)
 
-    @router.get("/datasets/{did}/attempts")
+    @router.get("/datasets/{did}/attempts", dependencies=[Depends(require_grant())])
     def attempts(request: Request, did: str):
         user = request.state.portal_user
         return service.attempts(user["user_id"], user["role"], request_ctx(request), did)

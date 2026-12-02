@@ -1,9 +1,9 @@
 FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
-COPY pyproject.toml README.md requirements.txt ./
+COPY pyproject.toml README.md requirements.txt requirements-serving.txt ./
 COPY src ./src
-RUN pip install --no-cache-dir -r requirements.txt \
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-serving.txt \
     && pip install --no-cache-dir --no-deps . \
     && rm -rf /app/build /app/src/*.egg-info \
     && groupadd --gid 10001 climate \

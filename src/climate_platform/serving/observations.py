@@ -1,0 +1,132 @@
+"""Extract long ``(slot, feature_id, cell_id, value)`` observations from Silver/Gold.
+
+This is the input contract for :func:`climate_platform.serving.feeds.build_feed_tables`.
+Each extractor reads one already-normalised artifact and reshapes it to the long form the
+batch aggregator expects, so the five dashboard feeds share a single aggregation engine.
+
+Global indicators (NOAA teleconnection/ENSO) are not per grid cell; they are carried on a
+single synthetic cell id (``CONUS``) which yields only the ``all`` zone, matching the
+dashboard contract (``byZone`` is empty for national indices).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from climate_platform.serving.nldas_hourly import FEATURES as NLDAS_FEATURES
+from climate_platform.serving.parquet_io import _require_pandas, read_rows_glob
+
+GLOBAL_CELL = "CONUS"
+
+USDM_FEATURES = ("drought", "d2plus")
+USGS_FEATURES = {"p7": "percFlow7day", "p14": "percFlow14day", "p28": "percFlow28day"}
+NOAA_TELE_FEATURES = ("pna", "nao", "ao")
+NOAA_ENSO_FEATURES = ("enso", "enso14", "enso28", "enso84")
+
+
+def _epoch_ms(series):
+    pd = _require_pandas()
+    return (pd.to_datetime(series, utc=True).astype("int64") // 1_000_000).astype("int64")
+
+
+def _long(frame, value_columns, *, slot_column="slot", cell_column="cell_id"):
+    _require_pandas()
+    keep = [slot_column, cell_column, *value_columns]
+    missing = [column for column in keep if column not in frame.columns]
+    if missing:
+        raise ValueError(f"Observations source missing columns: {missing}")
+    melted = frame[keep].melt(
+        id_vars=[slot_column, cell_column],
+        value_vars=list(value_columns),
+        var_name="feature_id",
+        value_name="value",
+    )
+    return melted.rename(columns={slot_column: "slot", cell_column: "cell_id"})[
+        ["slot", "feature_id", "cell_id", "value"]
+    ]
+
+
+def nldas_hourly_observations(
+    silver_root: str | Path, *, start: str | None = None, end: str | None = None
+):
+    """Read ``silver/nldas/hourly/product=*/date=/hour=/data.parquet`` into long form."""
+    pd = _require_pandas()
+    base = Path(silver_root) / "hourly"
+    frames = []
+    for path in sorted(base.glob("product=*/date=*/hour=*/data.parquet")):
+        day = path.parent.parent.name.split("=", 1)[1]
+        if start is not None and day < start:
+            continue
+        if end is not None and day > end:
+            continue
+        frames.append(pd.read_parquet(path))
+    if not frames:
+        return pd.DataFrame(columns=["slot", "feature_id", "cell_id", "value"])
+    frame = frames[0]
+    for extra in frames[1:]:
+        shared = [
+            column for column in extra.columns if column not in frame.columns or column == "grid_id"
+        ]
+        frame = frame.merge(extra[shared], on="grid_id", how="outer")
+    frame = frame.rename(columns={"grid_id": "cell_id"})
+    return _long(frame, [name for name in NLDAS_FEATURES if name in frame.columns])
+
+
+def usdm_observations(history_rows):
+    """Build drought (level 0..5) and d2plus (share %) observations from USDM history rows."""
+    pd = _require_pandas()
+    if not history_rows:
+        return pd.DataFrame(columns=["slot", "feature_id", "cell_id", "value"])
+    frame = pd.DataFrame(history_rows)
+    frame["slot"] = _epoch_ms(frame["week_date"])
+    frame["drought"] = frame["level"].astype(float)
+    frame["d2plus"] = (frame["level"] >= 3).astype(float) * 100.0
+    return _long(frame, list(USDM_FEATURES))
+
+
+def usgs_observations(grid_weekly_rows):
+    """Build percFlow7/14/28 observations from ``grid_weekly`` rows (grid_id/week_date/p*)."""
+    pd = _require_pandas()
+    if not grid_weekly_rows:
+        return pd.DataFrame(columns=["slot", "feature_id", "cell_id", "value"])
+    frame = pd.DataFrame(grid_weekly_rows)
+    frame = frame.rename(columns={"grid_id": "cell_id"})
+    frame["slot"] = _epoch_ms(frame["week_date"])
+    value_columns = {
+        source: target for source, target in USGS_FEATURES.items() if source in frame.columns
+    }
+    return _long(frame, list(value_columns), cell_column="cell_id")
+
+
+def noaa_tele_observations(climate_daily_rows):
+    """Build daily pna/nao/ao observations on the synthetic global cell."""
+    pd = _require_pandas()
+    if not climate_daily_rows:
+        return pd.DataFrame(columns=["slot", "feature_id", "cell_id", "value"])
+    frame = pd.DataFrame(climate_daily_rows)
+    frame["slot"] = _epoch_ms(frame["date"])
+    frame["cell_id"] = GLOBAL_CELL
+    return _long(frame, [name for name in NOAA_TELE_FEATURES if name in frame.columns])
+
+
+def noaa_enso_observations(climate_weekly_rows):
+    """Build weekly enso/14/28/84 observations on the synthetic global cell."""
+    pd = _require_pandas()
+    if not climate_weekly_rows:
+        return pd.DataFrame(columns=["slot", "feature_id", "cell_id", "value"])
+    frame = pd.DataFrame(climate_weekly_rows)
+    frame["slot"] = _epoch_ms(frame["week_date"])
+    frame["cell_id"] = GLOBAL_CELL
+    return _long(frame, [name for name in NOAA_ENSO_FEATURES if name in frame.columns])
+
+
+def read_table(path: str | Path) -> list[dict]:
+    """Read a single Parquet file as rows (``[]`` when absent)."""
+    from climate_platform.serving.parquet_io import read_rows
+
+    return read_rows(path)
+
+
+def read_tree(directory: str | Path) -> list[dict]:
+    """Read every Parquet file under ``directory`` as rows."""
+    return read_rows_glob(directory)

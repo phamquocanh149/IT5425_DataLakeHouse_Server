@@ -1,14 +1,13 @@
-"""Storage wiring: select the object repository for the configured backend."""
+"""Storage wiring: the object repository is always MinIO/S3.
 
-from climate_platform.config import settings
+There is no filesystem object-storage backend in production: Bronze and every other data
+artifact live in the object store. Local disk holds only SQLite registries and temporary
+staging (see ``AGENTS.md``).
+"""
 
 
 def object_repository():
-    """Return the object repository for ``STORAGE_BACKEND`` (resolved at call time)."""
-    if settings.STORAGE_BACKEND == "s3":
-        from climate_platform.s3.minio_repository import S3Storage
+    """Return the single object repository used by the application."""
+    from climate_platform.s3.minio_repository import S3Storage
 
-        return S3Storage()
-    from climate_platform.s3.local_repository import LocalObjectRepository
-
-    return LocalObjectRepository()
+    return S3Storage()

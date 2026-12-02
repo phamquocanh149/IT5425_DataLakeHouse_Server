@@ -39,6 +39,14 @@ class Observation(RegistryBase):
     s3_bucket: Mapped[str | None] = mapped_column(Text, nullable=True)
     s3_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     s3_version_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Batch lookup columns (BUCKET_DESIGN.MD section 10.4). Nullable so legacy inserts and
+    # the ingestion path keep working; populated by the medallion/batch publishers.
+    product: Mapped[str | None] = mapped_column(Text, nullable=True)
+    observation_time: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    slot: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rows: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    expected_rows: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    region_rows_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         CheckConstraint("revision>=1", name="observations_revision_positive"),
@@ -62,6 +70,9 @@ class Observation(RegistryBase):
             sqlite_where=text("is_current=1"),
         ),
         Index("observation_owner", "client_id", "source"),
+        Index("observation_received_at", "received_at"),
+        Index("observation_source_product_time", "source", "product", "observation_time"),
+        Index("observation_feed_slot", "dataset_key", "slot"),
     )
 
 

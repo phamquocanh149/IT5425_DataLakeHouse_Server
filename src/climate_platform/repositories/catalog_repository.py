@@ -9,11 +9,10 @@ from __future__ import annotations
 
 import logging
 import threading
-import uuid
-from datetime import datetime, timezone
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 
 from climate_platform.config import settings
 from climate_platform.entity import registry as _registry  # noqa: F401  (populate metadata)
@@ -24,19 +23,74 @@ from climate_platform.repositories.database import (
     engine_for,
     retry_locked,
 )
-from climate_platform.s3.local_repository import LocalObjectRepository
 
 logger = logging.getLogger("climate_platform.catalog")
 _INITIALIZED_DATABASES = set()
 _INITIALIZE_LOCK = threading.Lock()
 
 
+def _unique_index_columns(db):
+    """Column tuples already covered by a unique index on ``observations``."""
+    covered = set()
+    for index in db.execute("PRAGMA index_list(observations)").fetchall():
+        if not index["unique"]:
+            continue
+        columns = tuple(row["name"] for row in db.execute(f"PRAGMA index_info({index['name']})"))
+        covered.add(columns)
+    return covered
+
+
+def _ensure_unique_constraints(db):
+    """Add identity/current unique indexes to registries created by an older schema.
+
+    ``create_all`` cannot alter an existing table, so migrated registries previously kept
+    only application-level protection. Duplicates fail closed rather than silently running
+    without the invariant.
+    """
+    covered = _unique_index_columns(db)
+    required = {
+        "observations_identity_sha256": (
+            "source",
+            "source_date",
+            "dataset_key",
+            "sha256",
+        ),
+        "observations_identity_revision": (
+            "source",
+            "source_date",
+            "dataset_key",
+            "revision",
+        ),
+    }
+    for name, columns in required.items():
+        if columns in covered:
+            continue
+        try:
+            db.execute(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS {name} ON observations ({', '.join(columns)})"
+            )
+        except IntegrityError as exc:
+            raise RuntimeError(
+                "Registry has duplicate observation identity rows; run reconciliation "
+                "and remove duplicates before upgrading"
+            ) from exc
+    try:
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS one_current_revision "
+            "ON observations (source, source_date, dataset_key) WHERE is_current=1"
+        )
+    except IntegrityError as exc:
+        raise RuntimeError(
+            "Registry has more than one current revision for a dataset identity; "
+            "run reconciliation before upgrading"
+        ) from exc
+
+
 class MetadataManager:
     """Local SQLite registry; a short-lived connection per operation, never shared across threads."""
 
-    def __init__(self, metadata_dir=None, local=None):
+    def __init__(self, metadata_dir=None):
         self.metadata_dir = metadata_dir or settings.metadata_path
-        self.local = local or LocalObjectRepository()
 
     @property
     def db_path(self):
@@ -62,9 +116,33 @@ class MetadataManager:
             }
             # Additive migration under a writer lock; legacy paths and blob records are retained.
             db.execute("BEGIN IMMEDIATE")
-            for column in ("s3_bucket", "s3_object_key", "s3_version_id"):
+            text_columns = (
+                "s3_bucket",
+                "s3_object_key",
+                "s3_version_id",
+                "product",
+                "region_rows_json",
+            )
+            integer_columns = ("observation_time", "slot", "rows", "expected_rows")
+            for column in text_columns:
                 if column not in columns:
                     db.execute(f"ALTER TABLE observations ADD COLUMN {column} TEXT")
+            for column in integer_columns:
+                if column not in columns:
+                    db.execute(f"ALTER TABLE observations ADD COLUMN {column} INTEGER")
+            # Indexes are idempotent DDL; create them for databases predating this schema.
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS observation_source_product_time "
+                "ON observations (source, product, observation_time)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS observation_feed_slot "
+                "ON observations (dataset_key, slot)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS observation_received_at ON observations (received_at)"
+            )
+            _ensure_unique_constraints(db)
             db.execute("PRAGMA user_version=1")
             db.commit()
 
@@ -160,73 +238,24 @@ class MetadataManager:
                     )
                     .values(is_current=0)
                 )
+                db.execute(
+                    sqlite_insert(ContentBlob)
+                    .values(sha256=sha256, stored_path=record.stored_path, size_bytes=size)
+                    .on_conflict_do_nothing(index_elements=[ContentBlob.sha256])
+                )
                 self._insert(db, record)
             db.commit()
         return True, previous is not None
 
     def resolve_raw(self, stored_path):
-        return self.local.resolve_raw(stored_path)
+        """Resolve a legacy local Bronze path for offline migration tools only.
 
-    def register_local(
-        self, temporary, source, source_date, dataset_key, filename, client_id, sha256, size
-    ):
-        from fastapi import HTTPException
-
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            identity = (source, source_date, dataset_key)
-            current, previous = self._state(db, identity, sha256, client_id)
-            if previous:
-                record = FileMetadata(**previous)
-                self.local.verify_raw(record.stored_path, sha256, size)
-                if record.status != "VERIFIED":
-                    raise HTTPException(503, "Stored content requires reconciliation")
-                duplicate = True
-            else:
-                blob = (
-                    db.execute(select(ContentBlob).where(ContentBlob.sha256 == sha256))
-                    .mappings()
-                    .first()
-                )
-                if blob:
-                    blob = dict(blob)
-                    self.local.verify_raw(blob["stored_path"], sha256, size)
-                    stored_path = blob["stored_path"]
-                else:
-                    stored_path = self.local.place(source, sha256, size, temporary)
-                    db.execute(
-                        insert(ContentBlob).values(
-                            sha256=sha256, stored_path=stored_path, size_bytes=size
-                        )
-                    )
-                record = FileMetadata(
-                    file_id="file_" + uuid.uuid4().hex,
-                    client_id=client_id,
-                    source=source,
-                    source_date=source_date,
-                    dataset_key=dataset_key,
-                    original_filename=filename,
-                    stored_path=stored_path,
-                    sha256=sha256,
-                    size_bytes=size,
-                    received_at=datetime.now(timezone.utc).isoformat(),
-                    revision=current["revision"] + 1 if current else 1,
-                    previous_file_id=current["file_id"] if current else None,
-                )
-                db.execute(
-                    update(Observation)
-                    .where(
-                        Observation.source == source,
-                        Observation.source_date == source_date,
-                        Observation.dataset_key == dataset_key,
-                    )
-                    .values(is_current=0)
-                )
-                self._insert(db, record)
-                duplicate = False
-            db.commit()
-        temporary.unlink(missing_ok=True)
-        return record, duplicate
+        Production never reads data from local disk; this lets the one-time legacy importer
+        and reconciler read files written by older local-backend versions.
+        """
+        path = (settings.BASE_DIR / stored_path).resolve()
+        path.relative_to(settings.bronze_path.resolve())
+        return path
 
     def get_by_file_id(self, file_id):
         with self.connection() as db:
@@ -237,17 +266,51 @@ class MetadataManager:
             )
             return FileMetadata(**dict(row)) if row else None
 
-    def list_all(self, source_filter=None, client_id=None, sources=None, *, read_only=False):
-        statement = select(Observation)
+    @staticmethod
+    def _scope(statement, source_filter, client_id, sources):
+        """Apply the shared list filters in SQL so LIMIT/OFFSET paginate correctly."""
         if source_filter:
             statement = statement.where(Observation.source == source_filter)
         if client_id:
             statement = statement.where(Observation.client_id == client_id)
+        if sources is not None:
+            statement = statement.where(Observation.source.in_(list(sources)))
+        return statement
+
+    def list_all(
+        self,
+        source_filter=None,
+        client_id=None,
+        sources=None,
+        *,
+        read_only=False,
+        limit=None,
+        offset=0,
+    ):
+        """List observations newest-first; optional LIMIT/OFFSET for pagination.
+
+        ``limit=None`` keeps the historical unpaginated behaviour. ``offset`` is applied
+        even without ``limit`` so a caller can page a large result on its own.
+        """
+        statement = select(Observation)
+        statement = self._scope(statement, source_filter, client_id, sources)
         statement = statement.order_by(Observation.received_at.desc())
+        if offset:
+            statement = statement.offset(offset)
+        if limit is not None:
+            statement = statement.limit(limit)
         mode = "ro" if read_only else "rw"
         with db_connection(self.db_path, mode=mode) as db:
             rows = [dict(row) for row in db.execute(statement).mappings().all()]
-        return [FileMetadata(**row) for row in rows if sources is None or row["source"] in sources]
+        return [FileMetadata(**row) for row in rows]
+
+    def count_all(self, source_filter=None, client_id=None, sources=None, *, read_only=False):
+        """Total observations matching the same scope as ``list_all`` (for paging headers)."""
+        statement = select(func.count()).select_from(Observation)
+        statement = self._scope(statement, source_filter, client_id, sources)
+        mode = "ro" if read_only else "rw"
+        with db_connection(self.db_path, mode=mode) as db:
+            return int(db.execute(statement).scalar_one())
 
 
 metadata_manager = MetadataManager()

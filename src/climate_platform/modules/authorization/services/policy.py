@@ -20,7 +20,12 @@ def readable_grants(store, user_id, dataset_id, layer=None, action="read"):
     readable = {k: v for k, v in grants.items() if "read" in v}
     if not readable or (layer and layer not in readable):
         raise PortalError(404, "RESOURCE_NOT_FOUND")
-    if layer and action not in readable[layer]:
+    if layer is None:
+        # No layer scope: the requested action must be present on at least one readable layer,
+        # otherwise the action check would be silently skipped for layer-less callers.
+        if not any(action in actions for actions in readable.values()):
+            raise PortalError(403, "ACTION_FORBIDDEN")
+    elif action not in readable[layer]:
         raise PortalError(403, "ACTION_FORBIDDEN")
     return readable
 

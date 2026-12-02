@@ -38,9 +38,19 @@ JOB_COLUMNS = frozenset(
 
 
 class Store:
-    def __init__(self, config):
+    def __init__(self, config, *, read_only=False):
         self.config = config.check()
         self.root = Path(config.output)
+        self.read_only = read_only
+        if read_only:
+            # Read-only stages must never mutate the immutable Bronze workspace (no
+            # CREATE TABLE / INSERT / WAL writes), and must work on read-only media.
+            db_path = self.root / "checkpoint.sqlite"
+            if not db_path.is_file():
+                raise FileNotFoundError(f"Missing USGS checkpoint: {db_path}")
+            self.db = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+            self.db.row_factory = sqlite3.Row
+            return
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / "checkpoint.sqlite")
         self.db.row_factory = sqlite3.Row

@@ -79,6 +79,33 @@ def _write_state(path, state):
     temporary.replace(path)
 
 
+def _refresh_serving(details, log=print):
+    """Best-effort versioned serving refresh after a successful USGS medallion build.
+
+    A serving failure must not undo a good medallion publish; the previous serving snapshot
+    stays active until the new one verifies and atomically swaps in.
+    """
+    from climate_platform.config import settings
+    from climate_platform.serving.trigger import maybe_refresh
+
+    if not settings.SERVING_AUTO_REFRESH:
+        return {"skipped": "auto-refresh disabled"}
+    gold_run = details.get("gold_run")
+    silver_run = details.get("silver_run")
+    weekly_run = details.get("weekly_run")
+    if not (gold_run and silver_run and weekly_run):
+        return {"skipped": "missing run paths"}
+    return maybe_refresh(
+        "usgs",
+        fingerprint_paths=[gold_run, silver_run, weekly_run],
+        serving_dir=settings.serving_path,
+        gold_run=gold_run,
+        silver_run=silver_run,
+        weekly_run=weekly_run,
+        log=log,
+    )
+
+
 class UsgsPublisher:
     source = "usgs"
 
@@ -119,7 +146,8 @@ class UsgsPublisher:
     def _run_bundle(self, receipt, records, store, root, log):
         result = PublishResult(source=self.source, bronze_records=len(records))
         root.mkdir(parents=True, exist_ok=True)
-        with medallion_lock(root / "publish.lock", "USGS bundle already running"):
+        # Share one lock with the non-bundle fallback so two publishers cannot race.
+        with medallion_lock(root.parent / "publish.lock", "USGS bundle already running"):
             inventory = root / "manifest.json"
             store.download(
                 receipt.s3_object_key,
@@ -213,6 +241,10 @@ class UsgsPublisher:
             }
             if not result.ready or result.failures:
                 return [], result
+            try:
+                result.details["serving"] = _refresh_serving(result.details, log)
+            except Exception as exc:
+                result.details["serving"] = {"error": f"{type(exc).__name__}: {exc}"}
             artifacts = []
             for stage in ("silver", "weekly", "gold"):
                 run = Path(report.details[f"{stage}_run"])
@@ -252,9 +284,13 @@ class UsgsPublisher:
             except Exception as exc:
                 result.failures["bundle"] = f"{type(exc).__name__}: {exc}"
                 return [], result
+        with medallion_lock(Path(cache_root) / "publish.lock", "USGS publisher already running"):
+            return self._run_legacy(eligible, bronze_store, Path(cache_root), log)
+
+    def _run_legacy(self, eligible, bronze_store, cache_root, log):
+        result = PublishResult(source=self.source)
         current = [r for r in eligible if not r.dataset_key.startswith(bundle.PREFIX)]
         result.bronze_records = len(current)
-        cache_root = Path(cache_root)
         uploads = cache_root / "uploads"
         bronze_root = cache_root / "bronze"
         silver_root = cache_root / "silver"
@@ -319,12 +355,17 @@ class UsgsPublisher:
         if not Path(grid).is_file() or not Path(wbd).is_file():
             result.reason = "missing USGS grid/WBD inputs (set USGS_GRID and USGS_WBD)"
             return [], result
+        try:
+            regions = self._workspace_regions(bronze_root)
+        except ValueError:
+            regions = None
         cfg = Config(
             start=self.start,
             end=self.end,
             output=str(bronze_root),
             silver_root=str(silver_root),
             gold_root=str(gold_root),
+            **(dict(regions=regions) if regions else {}),
         ).check()
         try:
             report = usgs_pipeline.run(cfg, grid, wbd, log=log)
@@ -335,6 +376,11 @@ class UsgsPublisher:
         result.reason = report.reason
         result.failures.update(report.failures)
         result.details = report.details
+        if result.ready and not result.failures:
+            try:
+                result.details["serving"] = _refresh_serving(result.details, log)
+            except Exception as exc:
+                result.details["serving"] = {"error": f"{type(exc).__name__}: {exc}"}
 
         artifacts = []
         if usgs_pipeline._completed_runs(silver_root, "silver"):

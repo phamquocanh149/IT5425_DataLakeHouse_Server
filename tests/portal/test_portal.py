@@ -573,10 +573,11 @@ def test_atomic_grant_and_audit_failure(portal):
 
 def test_quota_and_concurrency_limits(portal):
     user, _ = login(portal)
+    limit = portal["cfg"].rate_limit_metadata_per_minute
     with portal["store"].db() as db:
         db.execute(
             "INSERT OR REPLACE INTO usage VALUES (?,?,?,?)",
-            (user["user_id"], "metadata", int(time.time()) // 60, 120),
+            (user["user_id"], "metadata", int(time.time()) // 60, limit),
         )
     r = portal["client"].get("/api/portal/v1/overview")
     assert r.status_code == 429 and r.headers["Retry-After"]

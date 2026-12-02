@@ -4,7 +4,7 @@ import hashlib
 import secrets
 import time
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 
 from climate_platform.common.errors import PortalError
 from climate_platform.common.security import hash_password, verify_password
@@ -98,6 +98,14 @@ class UserRepository:
             .where(User.user_id == target)
             .values(role=role, enabled=int(enabled), version=User.version + 1)
         )
+
+    def count_enabled_admins(self, db, *, exclude=None):
+        statement = (
+            select(func.count()).select_from(User).where(User.role == "Admin", User.enabled == 1)
+        )
+        if exclude:
+            statement = statement.where(User.user_id != exclude)
+        return int(db.execute(statement).scalar_one())
 
 
 class SessionRepository:

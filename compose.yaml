@@ -3,12 +3,12 @@ x-medallion-environment: &medallion-environment
   BASE_DIR: /storage
   METADATA_DIR: metadata
   SCRATCH_DIR: /worker-cache
-  STORAGE_BACKEND: s3
   S3_ENDPOINT: http://minio:9000
   S3_REGION: ${S3_REGION:-us-east-1}
   S3_BUCKET_BRONZE: ${S3_BUCKET_BRONZE:-climate-bronze}
   S3_BUCKET_SILVER: ${S3_BUCKET_SILVER:-climate-silver}
   S3_BUCKET_GOLD: ${S3_BUCKET_GOLD:-climate-gold}
+  S3_BUCKET_SERVING: ${S3_BUCKET_SERVING:-climate-serving}
   S3_ACCESS_KEY: ${MEDALLION_S3_ACCESS_KEY:-climate-worker}
   S3_SECRET_KEY: ${MEDALLION_S3_SECRET_KEY:-${MINIO_ROOT_PASSWORD}}
   MEDALLION_S3_ACCESS_KEY: ${MEDALLION_S3_ACCESS_KEY:-climate-worker}
@@ -35,8 +35,8 @@ services:
       COLLECTOR_SOURCES: '${COLLECTOR_SOURCES:-["usdm","noaa","usgs","nldas"]}'
       ENABLE_STATIC_KEYS: ${ENABLE_STATIC_KEYS:-true}
       API_KEYS: '${API_KEYS:-[]}'
-      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-120}
-      DAILY_UPLOAD_QUOTA_BYTES: ${DAILY_UPLOAD_QUOTA_BYTES:-1073741824}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-6000}
+      DAILY_UPLOAD_QUOTA_BYTES: ${DAILY_UPLOAD_QUOTA_BYTES:-21474836480}
       REQUIRE_SSE_KMS: ${REQUIRE_SSE_KMS:-false}
       REQUIRE_OBJECT_LOCK: ${REQUIRE_OBJECT_LOCK:-false}
       SQLITE_BUSY_TIMEOUT_SECONDS: ${SQLITE_BUSY_TIMEOUT_SECONDS:-0.5}
@@ -45,16 +45,18 @@ services:
       DATA_LAKE_DIR: data_lake
       METADATA_DIR: metadata
       TEMP_DIR: data_lake/temp
-      STORAGE_BACKEND: s3
       S3_ENDPOINT: http://minio:9000
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_BUCKET_BRONZE: ${S3_BUCKET_BRONZE:-climate-bronze}
+      S3_BUCKET_SERVING: ${S3_BUCKET_SERVING:-climate-serving}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:?Set S3_ACCESS_KEY}
       S3_SECRET_KEY: ${S3_SECRET_KEY:?Set S3_SECRET_KEY}
       MAX_FILE_SIZE_BYTES: ${MAX_FILE_SIZE_BYTES:-20971520}
       CHUNK_SIZE_BYTES: ${CHUNK_SIZE_BYTES:-1048576}
+      ENABLE_MONITOR: ${ENABLE_MONITOR:-true}
     volumes:
       - bronze:/storage/data_lake
+      - serving:/storage/data_lake/serving
       - registry:/storage/metadata
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2)"]
@@ -107,6 +109,7 @@ services:
       S3_BUCKET_SILVER: ${S3_BUCKET_SILVER:-climate-silver}
       S3_BUCKET_GOLD: ${S3_BUCKET_GOLD:-climate-gold}
       S3_BUCKET_WAREHOUSE: ${S3_BUCKET_WAREHOUSE:-climate-warehouse}
+      S3_BUCKET_SERVING: ${S3_BUCKET_SERVING:-climate-serving}
       MEDALLION_S3_ACCESS_KEY: ${MEDALLION_S3_ACCESS_KEY:-climate-worker}
       MEDALLION_S3_SECRET_KEY: ${MEDALLION_S3_SECRET_KEY:?Set MEDALLION_S3_SECRET_KEY}
     volumes:
@@ -131,6 +134,7 @@ services:
     volumes:
       - registry:/storage/metadata
       - medallion-cache:/worker-cache
+      - serving:/storage/data_lake/serving
       - dagster-home:/dagster-home
     command:
       - dagster
@@ -200,6 +204,7 @@ services:
     volumes:
       - registry:/storage/metadata
       - medallion-cache:/worker-cache
+      - serving:/storage/data_lake/serving
       - dagster-home:/dagster-home
       - ./deploy/dagster/dagster.yaml:/dagster-home/dagster.yaml:ro
       - ./deploy/dagster/workspace.yaml:/dagster-home/workspace.yaml:ro
@@ -220,4 +225,5 @@ volumes:
   registry:
   minio-data:
   medallion-cache:
+  serving:
   dagster-home:

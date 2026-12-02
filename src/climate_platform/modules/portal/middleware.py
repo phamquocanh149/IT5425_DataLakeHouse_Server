@@ -50,17 +50,24 @@ def portal_access(config, store):
             sqlite3.Error,
             SQLAlchemyError,
             httpx.HTTPError,
-            KeyError,
-            ValueError,
         ) as exc:
             logger.error(
-                "Portal request failed request_id=%s type=%s",
+                "Portal storage failure request_id=%s type=%s",
                 request.state.request_id,
                 type(exc).__name__,
             )
             response = error_response(
                 PortalError(503, "STORAGE_UNAVAILABLE"), request.state.request_id
             )
+        except (KeyError, ValueError) as exc:
+            # Programming/data-shape bugs are not transient storage outages. Surface them as
+            # 500 so regression tests fail instead of a misleading retryable 503.
+            logger.exception(
+                "Portal internal error request_id=%s type=%s",
+                request.state.request_id,
+                type(exc).__name__,
+            )
+            response = error_response(PortalError(500, "INTERNAL_ERROR"), request.state.request_id)
         finally:
             if lease:
                 await run_in_threadpool(store.release, lease)

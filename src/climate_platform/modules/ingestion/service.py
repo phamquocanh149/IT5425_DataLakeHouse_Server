@@ -80,15 +80,46 @@ class IngestionService:
             staged.path.unlink(missing_ok=True)
             raise
 
-    async def list_uploads(self, client_id: str, source: Optional[str] = None):
-        """List verified uploads, scoped to the caller's authorized sources."""
-        logger.info("Client '%s' requested upload list (source_filter=%s)", client_id, source)
-        return await run_in_threadpool(
+    async def list_uploads(
+        self,
+        client_id: str,
+        source: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ):
+        """List verified uploads, scoped to the caller's authorized sources.
+
+        Returns ``(items, total)`` where ``total`` is the full matching count regardless
+        of ``limit``/``offset``; an unpaginated request (``limit is None`` with no offset)
+        short-circuits ``total`` to the returned length to preserve the historical single
+        query.
+        """
+        logger.info(
+            "Client '%s' requested upload list (source_filter=%s, limit=%s, offset=%s)",
+            client_id,
+            source,
+            limit,
+            offset,
+        )
+        client_scope = None if client_id == "admin" else client_id
+        sources = None if client_id == "admin" else allowed_sources(client_id)
+        items = await run_in_threadpool(
             self.catalog.list_all,
             source_filter=source,
-            client_id=None if client_id == "admin" else client_id,
-            sources=None if client_id == "admin" else allowed_sources(client_id),
+            client_id=client_scope,
+            sources=sources,
+            limit=limit,
+            offset=offset,
         )
+        if limit is None and not offset:
+            return items, len(items)
+        total = await run_in_threadpool(
+            self.catalog.count_all,
+            source_filter=source,
+            client_id=client_scope,
+            sources=sources,
+        )
+        return items, total
 
 
 async def process_file_upload(

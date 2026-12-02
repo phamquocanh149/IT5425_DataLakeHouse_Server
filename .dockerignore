@@ -2,6 +2,7 @@
 !pyproject.toml
 !README.md
 !requirements.txt
+!requirements-serving.txt
 !requirements-gis.txt
 !requirements-nldas.txt
 !requirements-dagster.txt

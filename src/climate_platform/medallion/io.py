@@ -117,6 +117,11 @@ def outputs_complete(root, marker, expected) -> bool:
             return False
         if path.stat().st_size != info.get("size_bytes"):
             return False
+        # A same-size but corrupted output must not be treated as complete. Older markers
+        # without a recorded digest keep the historical size-only check.
+        digest = info.get("sha256")
+        if digest and file_hash(path) != digest:
+            return False
     return True
 
 

@@ -42,8 +42,6 @@ def sqlite_probe():
 def validate_storage():
     sqlite_probe()
     access_probe()
-    if settings.STORAGE_BACKEND != "s3":
-        return
     with closing(s3_probe_client()) as client:
         bucket = settings.S3_BUCKET_BRONZE
         client.head_bucket(Bucket=bucket)
@@ -93,9 +91,8 @@ class Readiness:
             try:
                 sqlite_probe()
                 access_probe()
-                if settings.STORAGE_BACKEND == "s3":
-                    with closing(s3_probe_client()) as client:
-                        client.head_bucket(Bucket=settings.S3_BUCKET_BRONZE)
+                with closing(s3_probe_client()) as client:
+                    client.head_bucket(Bucket=settings.S3_BUCKET_BRONZE)
                 self.ok = True
             except Exception as exc:
                 logger.warning("Readiness dependency failed: %s", type(exc).__name__)

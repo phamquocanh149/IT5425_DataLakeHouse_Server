@@ -7,6 +7,7 @@ from dagster import (
     AssetExecutionContext,
     AssetKey,
     AssetOut,
+    AssetSelection,
     AssetSpec,
     Config,
     DefaultScheduleStatus,
@@ -16,6 +17,7 @@ from dagster import (
     RetryPolicy,
     ScheduleDefinition,
     define_asset_job,
+    in_process_executor,
     multi_asset,
     resource,
 )
@@ -24,6 +26,11 @@ from climate_platform.config import settings
 from climate_platform.modules.processing.auto_publish import (
     default_publishers,
     publish_source,
+)
+from climate_platform.orchestration.serving import (
+    serving_asset_keys,
+    serving_assets,
+    source_serving_asset_keys,
 )
 from climate_platform.repositories.catalog_repository import metadata_manager
 from climate_platform.s3.layers import LayerStore
@@ -134,9 +141,59 @@ publish_schedule = ScheduleDefinition(
     description="Materialize every dataset's medallion every five minutes.",
 )
 
+# Serving builds share one non-blocking ``.serving-build.lock``, so the serving steps must run
+# one at a time; the in-process executor serialises them (cross-run overlap relies on retries).
+serving_all_job = define_asset_job(
+    "serving_publish_all",
+    selection=AssetSelection.assets(*serving_asset_keys),
+    executor_def=in_process_executor,
+    description=(
+        "Rebuild every versioned serving feed from the medallion cache; unchanged inputs skip "
+        "without swapping current."
+    ),
+)
+serving_source_jobs = [
+    define_asset_job(
+        f"serving_publish_{source}",
+        selection=AssetSelection.assets(*source_serving_asset_keys[source]),
+        executor_def=in_process_executor,
+        description=f"Rebuild {source} serving feeds (versioned + atomic swap).",
+    )
+    for source in SOURCES
+]
+serving_backfill_job = define_asset_job(
+    "serving_backfill_all",
+    selection=AssetSelection.assets(
+        *[f"{source}_{layer}" for source in SOURCES for layer in LAYERS],
+        *serving_asset_keys,
+    ),
+    executor_def=in_process_executor,
+    description=(
+        "Full medallion + serving rebuild for manual backfill; pass config.force to bypass the "
+        "serving fingerprint."
+    ),
+)
+serving_schedule = ScheduleDefinition(
+    job=serving_all_job,
+    # Offset from the medallion ``*/5`` schedule (minutes 2,7,...) to reduce overlap with the
+    # publisher hook that also holds the serving lock.
+    cron_schedule="2-57/5 * * * *",
+    default_status=DefaultScheduleStatus.RUNNING,
+    description=(
+        "Reconcile versioned serving feeds every five minutes as the backstop for the publisher "
+        "fast path."
+    ),
+)
+
 defs = Definitions(
-    assets=[*source_assets, *medallion_assets],
-    jobs=[publish_all_job, *source_jobs],
-    schedules=[publish_schedule],
+    assets=[*source_assets, *medallion_assets, *serving_assets],
+    jobs=[
+        publish_all_job,
+        *source_jobs,
+        serving_all_job,
+        *serving_source_jobs,
+        serving_backfill_job,
+    ],
+    schedules=[publish_schedule, serving_schedule],
     resources={"layer_stores": layer_stores},
 )

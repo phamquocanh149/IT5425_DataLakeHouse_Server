@@ -49,7 +49,6 @@ class MemoryS3:
 @pytest.fixture
 def storage(monkeypatch):
     fake = MemoryS3()
-    monkeypatch.setattr(settings, "STORAGE_BACKEND", "s3")
     monkeypatch.setattr("climate_platform.s3.minio_repository.S3Storage", lambda: fake)
     return fake
 
@@ -253,10 +252,8 @@ def test_legacy_schema_is_migrated_explicitly(tmp_path):
         assert {"s3_bucket", "s3_object_key", "s3_version_id"} <= fields
 
 
-def test_migration_and_reconcile_release_writer_during_s3(storage, monkeypatch):
-    monkeypatch.setattr(settings, "STORAGE_BACKEND", "local")
+def test_migration_and_reconcile_release_writer_during_s3(storage):
     send()
-    monkeypatch.setattr(settings, "STORAGE_BACKEND", "s3")
     storage.on_io = assert_writer_available
     assert not migrate_bronze(dry_run=False)["errors"]
     assert not reconcile_s3(repair=True)["missing"]

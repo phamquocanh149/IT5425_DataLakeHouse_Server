@@ -49,10 +49,6 @@ def week_hours(week_date):
     return [end - timedelta(hours=168 - index) for index in range(168)]
 
 
-def missing_hours(week_date, records):
-    return [hour for hour in week_hours(week_date) if hour not in records]
-
-
 def ready_weeks(dates, inventories):
     """Per product, reference weeks whose 168 hours are all present in Bronze."""
     ready = {product: [] for product in inventories}

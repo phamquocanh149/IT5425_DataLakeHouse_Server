@@ -225,3 +225,33 @@ Full-volume MinIO drill là test cô lập; chưa chạy local vì thiếu Docke
 Xem [Stage 5](../docs/STAGE5_PRODUCTION_READINESS.md); trạng thái PARTIAL cho
 production/off-host, dù full 130 tests local PASS. Recipe pilot cũ đã
 khôi phục đúng SHA-256 và được lưu trong vendor/usdm/recipes; không dùng làm worker hiện tại.
+
+## Bucket layout v2 + serving/monitor (2026-12-01)
+
+Thiết kế ở [`.agents/plans/BUCKET_DESIGN.MD`](../.agents/plans/BUCKET_DESIGN.MD); hướng dẫn
+chuyển nhóm ở [`docs/BUCKET_LAYOUT_V2.md`](BUCKET_LAYOUT_V2.md). Vị trí code mới:
+
+- `s3/grammar.py` — grammar key time-partitioned/product-aware (`bronze_key`, `manifest_key`,
+  `silver_nldas_hourly_key`, `serving_feed_key`, ...) cho artifact Silver/Gold/Serving. Raw
+  ingestion `/upload` vẫn dùng `s3/keys.py::object_key` (contract cũ).
+- `serving/` — precompute đọc tối ưu: `catalog` (JSON mirror `config.js`: datasets→feeds→features,
+  regions id chuẩn), `grid` (+adjacency, state/region/corn từ US-states GeoJSON khi có shapely),
+  `feeds` (slots/features/zones + manifest), `observations` (Silver/Gold → dạng long),
+  `usdm` (history, `order` theo grid canonical), `nldas_hourly` (cells + manifest), `manifest`,
+  `publish`, `parquet_io` (lazy pandas/pyarrow).
+- `modules/monitor/` — router `/api/*` (catalog/batches/status/spatial/usdm/outlook/alerts/stream);
+  `controller` + `service` (đọc serving, map cell/gage/outlook camelCase) + `alerts`
+  (ledger ORM, contract fields trong `meta_json`) + `rules` (14 luật) + `events` (SSE bus).
+- `entity/monitor.py` + `MonitorBase` — `metadata/monitor.sqlite3` (alert ledger).
+- `datasets/nldas/hourly.py` — Bronze `.nc` → Silver hourly (tái dùng `silver.read_hour`).
+- `common/batch_fields.py` — suy ra `product/observation_time/slot` ở ingest (registry batch lookup).
+- `scripts/process_data/serving/build_serving.py` — CLI: `catalog`, `grid`, `hourly-silver`,
+  `usdm`, `nldas-hourly`, `feeds`, `alerts`, `publish`, `all`.
+- `config.py` — `S3_BUCKET_SERVING`, `ENABLE_MONITOR`, `MONITOR_CADENCE_SECONDS`, `serving_path`.
+- `requirements-serving.txt` — pandas/pyarrow cho image API (nếu không, endpoint Parquet trả 503).
+- `scripts/ops/minio-init.sh` + `compose.yaml` — bucket `climate-serving`, policy, volume `serving`.
+
+Test: `tests/serving/` (grammar/catalog/observations/builder khi có pandas), `tests/monitor/`
+(ledger + rules + HTTP `/api/*` + service fallback). Alert engine 14 luật và nối
+`build_feed_tables` đã có code; việc còn lại là **môi trường**: reset volume, crawl/ingest lại
+nguồn rồi chạy `build_serving.py` (xem checklist BUCKET_DESIGN mục 13).

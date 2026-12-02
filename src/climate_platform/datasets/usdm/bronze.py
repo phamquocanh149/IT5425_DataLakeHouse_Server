@@ -68,7 +68,10 @@ def materialize_raw(manager, record, target):
             with response["Body"] as source, target.open("wb") as output:
                 shutil.copyfileobj(source, output)
         finally:
-            storage.client.close()
+            # ``LocalObjectRepository`` has no S3 client; only S3Storage owns one to close.
+            client = getattr(storage, "client", None)
+            if client is not None:
+                client.close()
     else:
         shutil.copyfile(manager.resolve_raw(record.stored_path), target)
     if target.stat().st_size != record.size_bytes or file_hash(target) != record.sha256:

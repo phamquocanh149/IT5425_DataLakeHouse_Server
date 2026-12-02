@@ -21,7 +21,7 @@ from climate_platform.medallion.io import write_json_atomic
 
 
 def export(config):
-    store = Store(config)
+    store = Store(config, read_only=True)
     try:
         folder = store.root / "csv"
         folder.mkdir(exist_ok=True)
@@ -65,7 +65,7 @@ def compare(config, reference):
     sites = {r["site_id"] for r in refs}
     if len(sites) < 5:
         raise ValueError("Manual cross-check requires at least five stations")
-    store = Store(config)
+    store = Store(config, read_only=True)
     mismatches = []
     try:
         for site in sites:

@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.cors import CORSMiddleware
 
 from climate_platform.common.errors import register_exception_handlers
 from climate_platform.common.middleware import AccessMiddleware
@@ -39,6 +40,10 @@ async def lifespan(app: FastAPI):
     settings.ensure_directories()
     await run_in_threadpool(metadata_manager.initialize)
     await run_in_threadpool(initialize_access_store)
+    if settings.ENABLE_MONITOR:
+        from climate_platform.modules.monitor import alerts as monitor_alerts
+
+        await run_in_threadpool(monitor_alerts.initialize)
     await run_in_threadpool(validate_storage)
     readiness.reset()
     logger.info(
@@ -66,6 +71,16 @@ app.add_middleware(
     charge=charge,
     max_file_size_bytes=settings.MAX_FILE_SIZE_BYTES,
 )
+if settings.ENABLE_MONITOR and settings.MONITOR_CORS_ORIGIN_REGEX:
+    # The monitor-ui is a static page opened on a loopback port (e.g. 8765); allow it to call
+    # /api/* cross-origin without opening the API to arbitrary browser origins.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=settings.MONITOR_CORS_ORIGIN_REGEX,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "X-API-Key"],
+        max_age=600,
+    )
 register_exception_handlers(app)
 
 # Portal is opt-in; existing collectors and deployment defaults remain unchanged.
@@ -80,5 +95,12 @@ if portal_config.enabled:
 app.include_router(build_system_module())
 app.include_router(build_ingestion_module())
 
-# CORS setup (allow local development if needed)
-# No browser cross-origin access is needed by the HTTPX client.
+# Monitoring dashboard contract under /api/* (serving layer + alert ledger). Opt out with
+# ENABLE_MONITOR=false. Portal stays isolated under /api/portal/v1.
+if settings.ENABLE_MONITOR:
+    from climate_platform.modules.monitor.module import build_monitor_module
+
+    app.include_router(build_monitor_module())
+
+# Browser CORS is limited to the loopback monitor-ui origin (see MONITOR_CORS_ORIGIN_REGEX);
+# the collector HTTPX client does not need cross-origin access.

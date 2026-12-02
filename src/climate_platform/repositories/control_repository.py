@@ -159,14 +159,13 @@ class Store:
                 db.execute(delete(Transient).where(Transient.token == hashed))
             return json.loads(row["data"])
 
-    def limit(self, uid, category):
+    def limit(self, uid, category, maximum):
         """Per-minute counter as a single atomic upsert; no ``BEGIN IMMEDIATE`` on the hot path.
 
         The counter increments with one ``INSERT ... ON CONFLICT DO UPDATE ... RETURNING``
         statement (SQLite serializes it), so every request no longer opens a write
         transaction that holds the store lock across a read.
         """
-        maximum = {"metadata": 120, "preview": 30}[category]
         minute = int(time.time()) // 60
         with self.db() as db:
             row = (

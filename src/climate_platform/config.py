@@ -86,17 +86,37 @@ class Settings(BaseSettings):
     METADATA_DIR: str = Field(default_factory=_default_metadata_dir)
     SCRATCH_DIR: str = Field(default_factory=_default_scratch_dir)
     TEMP_DIR: str | None = None  # legacy alias read into SCRATCH_DIR when SCRATCH_DIR unset
-    STORAGE_BACKEND: Literal["local", "s3"] = "s3"
+    # Object storage is always MinIO/S3; local disk only holds SQLite + temp staging.
     S3_ENDPOINT: str = "http://minio:9000"
     S3_REGION: str = "us-east-1"
     S3_BUCKET_BRONZE: str = "climate-bronze"
     S3_BUCKET_SILVER: str = "climate-silver"
     S3_BUCKET_GOLD: str = "climate-gold"
     S3_BUCKET_WAREHOUSE: str = "climate-warehouse"
+    # Precomputed read-optimised layer for the monitoring dashboard contract (``/api/*``).
+    S3_BUCKET_SERVING: str = "climate-serving"
     S3_ACCESS_KEY: str = ""
     S3_SECRET_KEY: str = ""
     MEDALLION_S3_ACCESS_KEY: str = ""
     MEDALLION_S3_SECRET_KEY: str = ""
+
+    # Monitoring dashboard API (serving layer). Opt out with ENABLE_MONITOR=false.
+    ENABLE_MONITOR: bool = True
+    # /api/* exposes every serving dataset and mutates the alert ledger; require an API key
+    # (or a Portal session when Portal is enabled) unless explicitly disabled for a demo.
+    MONITOR_AUTH_REQUIRED: bool = True
+    MONITOR_CADENCE_SECONDS: int = Field(30, ge=1, le=3600)
+    # Browser CORS for the local monitor-ui (loopback host, any port). Set empty to disable.
+    MONITOR_CORS_ORIGIN_REGEX: str = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+    # Serving layer versioning: builders write immutable ``versions/<id>`` trees and flip the
+    # ``current`` pointer atomically, so ``/api/*`` never reads a half-written or mixed tree.
+    # With versioning off (or no ``current`` pointer yet) the legacy flat tree is served as-is.
+    SERVING_VERSIONING: bool = True
+    # How many recently built serving versions to keep; older ones are pruned after a swap.
+    SERVING_VERSION_RETENTION: int = Field(3, ge=1, le=50)
+    # Automatically rebuild the versioned serving layer after a successful medallion publish
+    # (publisher hooks). Opt out to keep publishers from touching the serving tree.
+    SERVING_AUTO_REFRESH: bool = True
 
     SQLITE_BUSY_TIMEOUT_SECONDS: float = Field(0.5, gt=0, le=5)
 
@@ -104,8 +124,9 @@ class Settings(BaseSettings):
     READINESS_TIMEOUT_SECONDS: float = Field(0.5, gt=0, le=2)
     API_KEYS: list[APIKeyRecord] = Field(default_factory=list)
     ENABLE_STATIC_KEYS: bool = True  # migration compatibility; disable for Internet deployment
-    RATE_LIMIT_PER_MINUTE: int = Field(120, gt=0)
-    DAILY_UPLOAD_QUOTA_BYTES: int = Field(1024 * 1024 * 1024, gt=0)
+    # Single-collector defaults; raise explicitly for a larger fleet.
+    RATE_LIMIT_PER_MINUTE: int = Field(6000, gt=0)
+    DAILY_UPLOAD_QUOTA_BYTES: int = Field(20 * 1024 * 1024 * 1024, gt=0)
     REQUIRE_SSE_KMS: bool = False
     REQUIRE_OBJECT_LOCK: bool = False
 
@@ -188,8 +209,8 @@ class Settings(BaseSettings):
             raise ValueError("Configured API keys must be distinct")
         if any(key.startswith("REPLACE_WITH") for key in active):
             raise ValueError("Replace placeholder API keys before starting Server")
-        if self.STORAGE_BACKEND == "s3" and (not self.S3_ACCESS_KEY or not self.S3_SECRET_KEY):
-            raise ValueError("S3_ACCESS_KEY and S3_SECRET_KEY are required for S3 storage")
+        if not self.S3_ACCESS_KEY or not self.S3_SECRET_KEY:
+            raise ValueError("S3_ACCESS_KEY and S3_SECRET_KEY are required")
         return self
 
     @property
@@ -209,6 +230,15 @@ class Settings(BaseSettings):
     @property
     def silver_path(self) -> Path:
         return self.local_data_dir / "silver"
+
+    @property
+    def gold_path(self) -> Path:
+        return self.local_data_dir / "gold"
+
+    @property
+    def serving_path(self) -> Path:
+        """Local working copy of the ``climate-serving`` read-optimised layer."""
+        return self.local_data_dir / "serving"
 
     @property
     def warehouse_path(self) -> Path:
@@ -248,6 +278,8 @@ class Settings(BaseSettings):
         self.scratch_path.mkdir(parents=True, exist_ok=True)
         self.metadata_path.mkdir(parents=True, exist_ok=True)
         self.silver_path.mkdir(parents=True, exist_ok=True)
+        self.gold_path.mkdir(parents=True, exist_ok=True)
+        self.serving_path.mkdir(parents=True, exist_ok=True)
         self.warehouse_path.mkdir(parents=True, exist_ok=True)
         for source in self.ALLOWED_SOURCES:
             (self.bronze_path / source).mkdir(parents=True, exist_ok=True)

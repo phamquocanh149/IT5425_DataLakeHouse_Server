@@ -1,8 +1,7 @@
 """Catalog service: business orchestration between the SQLite registry and object storage.
 
-The local backend commits the registry and Bronze file together through the repository.
-The S3 backend uses optimistic publication: object I/O never runs inside a writer
-transaction, a competing revision may leave a retained (never deleted) orphan, and any
+Bronze lives in the object store. Publication is optimistic: object I/O never runs inside a
+writer transaction, a competing revision may leave a retained (never deleted) orphan, and any
 storage/verify failure fails closed.
 """
 
@@ -10,7 +9,7 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
-from climate_platform.config import settings
+from climate_platform.common.batch_fields import derive_batch_fields
 from climate_platform.entity.view import FileMetadata
 
 logger = logging.getLogger("climate_platform.catalog")
@@ -44,19 +43,37 @@ class CatalogService:
     def get_by_file_id(self, file_id):
         return self.repository.get_by_file_id(file_id)
 
-    def list_all(self, source_filter=None, client_id=None, sources=None):
+    def list_all(
+        self,
+        source_filter=None,
+        client_id=None,
+        sources=None,
+        *,
+        limit=None,
+        offset=0,
+        read_only=False,
+    ):
         return self.repository.list_all(
-            source_filter=source_filter, client_id=client_id, sources=sources
+            source_filter=source_filter,
+            client_id=client_id,
+            sources=sources,
+            limit=limit,
+            offset=offset,
+            read_only=read_only,
+        )
+
+    def count_all(self, source_filter=None, client_id=None, sources=None, *, read_only=False):
+        return self.repository.count_all(
+            source_filter=source_filter,
+            client_id=client_id,
+            sources=sources,
+            read_only=read_only,
         )
 
     def register_upload(
         self, temporary, source, source_date, dataset_key, filename, client_id, sha256, size
     ):
-        if settings.STORAGE_BACKEND == "s3":
-            return self._register_s3(
-                temporary, source, source_date, dataset_key, filename, client_id, sha256, size
-            )
-        return self.repository.register_local(
+        return self._register_s3(
             temporary, source, source_date, dataset_key, filename, client_id, sha256, size
         )
 
@@ -106,6 +123,7 @@ class CatalogService:
                         s3_bucket=storage.bucket,
                         s3_object_key=key,
                         s3_version_id=version,
+                        **derive_batch_fields(source, source_date, filename),
                     )
                 committed, duplicate = repo.commit_published(
                     record, identity, sha256, client_id, current, previous, size

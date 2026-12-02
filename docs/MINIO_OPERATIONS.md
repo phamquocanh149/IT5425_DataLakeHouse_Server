@@ -50,11 +50,18 @@ powershell -File scripts\ops\minio-init.ps1
 can be rewritten by MSYS path conversion; prefix the command with `MSYS_NO_PATHCONV=1` or use
 the `.bat`/`.ps1` wrappers above.
 
-The initializer is idempotent. All four buckets are private and versioned. The dedicated
-ingestion identity can list Bronze and GET/PUT only the four supported source prefixes;
-it cannot delete raw or access Silver/Gold/Warehouse. Root credentials are not passed to
-FastAPI. Versioning is defense in depth, not Object Lock: administrators can still alter
-objects. The adapter uses conditional PUT (If-None-Match: *) to prevent overwrite.
+The initializer is idempotent. All five buckets (Bronze, Silver, Gold, Warehouse, **Serving**)
+are private and versioned. The dedicated ingestion identity can list Bronze and GET/PUT only
+the four supported source prefixes; it cannot delete raw or access Silver/Gold/Warehouse. The
+medallion identity reads Bronze and GET/PUTs Silver/Gold/**Serving**. Root credentials are not
+passed to FastAPI. Versioning is defense in depth, not Object Lock: administrators can still
+alter objects. The adapter uses conditional PUT (If-None-Match: *) to prevent overwrite.
+
+`climate-serving` holds the precomputed dashboard tables (`catalog/`, `grid/`, `feeds/*`,
+`nldas/hourly/`, `usdm/history/`, `usgs/stations/`). Publish it from a host with the medallion
+identity (`MEDALLION_S3_*`), e.g. `python scripts/process_data/serving/build_serving.py publish`,
+not from the lean `api` container. For the dev/test reset-sạch flow see
+[BUCKET_LAYOUT_V2.md](BUCKET_LAYOUT_V2.md) mục 4; never `docker compose down -v`.
 
 ## Migration
 

@@ -39,3 +39,9 @@ class AccessBase(DeclarativeBase):
     """``metadata/access.sqlite3`` — rate-limit and quota accounting."""
 
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+
+class MonitorBase(DeclarativeBase):
+    """``metadata/monitor.sqlite3`` — monitoring dashboard operational state (alerts)."""
+
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)

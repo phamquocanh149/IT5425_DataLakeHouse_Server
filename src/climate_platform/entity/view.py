@@ -30,3 +30,10 @@ class FileMetadata(BaseModel):
     is_current: bool = True
     error_message: Optional[str] = None
     status: str = Field("VERIFIED", description="Verification status (VERIFIED, DUPLICATE, etc.)")
+    # Batch lookup columns (derived at ingest; see common/batch_fields.py).
+    product: Optional[str] = None
+    observation_time: Optional[int] = None
+    slot: Optional[int] = None
+    rows: Optional[int] = None
+    expected_rows: Optional[int] = None
+    region_rows_json: Optional[str] = None

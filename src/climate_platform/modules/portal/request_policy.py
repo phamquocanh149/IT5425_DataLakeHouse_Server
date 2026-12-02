@@ -68,7 +68,9 @@ async def admit(store, request, config, path):
     """Return ``(actor, lease)`` once the request is authenticated and within limits."""
     if path in PUBLIC_PATHS:
         host = request.client.host if request.client else "unknown"
-        await run_in_threadpool(store.limit, "auth:" + host, "metadata")
+        await run_in_threadpool(
+            store.limit, "auth:" + host, "metadata", config.rate_limit_metadata_per_minute
+        )
         if request.method in WRITE_METHODS:
             await cap_body(request)
         return None, None
@@ -77,8 +79,15 @@ async def admit(store, request, config, path):
     actor = user["user_id"]
     await enforce_csrf_and_cap(request, user, config.origin)
     category = category_for(path)
-    await run_in_threadpool(store.limit, actor, category)
+    maximum = (
+        config.rate_limit_preview_per_minute
+        if category == "preview"
+        else config.rate_limit_metadata_per_minute
+    )
+    await run_in_threadpool(store.limit, actor, category, maximum)
     lease = None
     if category == "preview":
-        lease = await run_in_threadpool(store.acquire, actor, "preview", 4, 10)
+        lease = await run_in_threadpool(
+            store.acquire, actor, "preview", config.preview_max_concurrent, 10
+        )
     return actor, lease

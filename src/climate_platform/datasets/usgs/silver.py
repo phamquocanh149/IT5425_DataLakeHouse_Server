@@ -59,7 +59,7 @@ def silver(cfg, grid_path, wbd_path, silver_root=None):
             for s in sites
         ]
     )
-    store = Store(cfg)
+    store = Store(cfg, read_only=True)
     try:
         jobs = list(store.db.execute("SELECT * FROM jobs ORDER BY site,year"))
         with stage(silver_root, "silver", [root / "catalog.json", grid_path, wbd_path]) as (run, m):

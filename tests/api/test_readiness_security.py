@@ -54,7 +54,6 @@ def test_s3_failure_cached_and_recovery(client, monkeypatch):
     fake.__enter__.return_value = fake
     fake.head_bucket.side_effect = TimeoutError
     monkeypatch.setattr(module, "s3_probe_client", lambda: fake)
-    monkeypatch.setattr(settings, "STORAGE_BACKEND", "s3")
     readiness.reset()
     for _ in range(3):
         assert client.get("/readyz").status_code == 503
@@ -74,7 +73,6 @@ def test_startup_storage_contract(client, monkeypatch):
     )
     fake.get_bucket_versioning.return_value = {"Status": "Suspended"}
     monkeypatch.setattr(module, "s3_probe_client", lambda: fake)
-    monkeypatch.setattr(settings, "STORAGE_BACKEND", "s3")
     with pytest.raises(RuntimeError, match="versioning"):
         validate_storage()
     fake.get_bucket_versioning.return_value = {"Status": "Enabled"}
@@ -192,7 +190,6 @@ def test_optional_storage_controls(client, monkeypatch):
     )
     fake.get_bucket_encryption.return_value = {"ServerSideEncryptionConfiguration": {"Rules": []}}
     monkeypatch.setattr(module, "s3_probe_client", lambda: fake)
-    monkeypatch.setattr(settings, "STORAGE_BACKEND", "s3")
     monkeypatch.setattr(settings, "REQUIRE_SSE_KMS", True)
     with pytest.raises(RuntimeError, match="SSE-KMS"):
         validate_storage()

@@ -37,13 +37,16 @@ controls the older client01/client02 identities, independently of static-key mod
 Secret verification uses `hmac.compare_digest` on fixed-length hashes.
 
 Authentication runs before multipart parsing. Persistent SQLite accounting applies
-`RATE_LIMIT_PER_MINUTE` (default 120) and `DAILY_UPLOAD_QUOTA_BYTES` (default 1 GiB)
-to both key ID and client ID. Rotation cannot reset the client budget. Limits are
-atomic across API processes sharing the metadata volume. Quota counts received
-multipart bytes, including overhead and unsuccessful/retried uploads; UTC midnight
-resets the daily window. 429 includes Retry-After; accounting failure returns 503.
-Keep the metadata volume persistent. Multi-host deployment requires a shared
-transactional limiter; do not place SQLite on a network filesystem.
+`RATE_LIMIT_PER_MINUTE` (dev default 100000; set lower for production) and
+`DAILY_UPLOAD_QUOTA_BYTES` (dev default 100 GiB) to both key ID and client ID.
+Rotation cannot reset the client budget. Limits are atomic across API processes sharing
+the metadata volume. Quota counts received multipart bytes, including overhead and
+unsuccessful/retried uploads; UTC midnight resets the daily window. 429 includes
+Retry-After; accounting failure returns 503. Keep the metadata volume persistent.
+Multi-host deployment requires a shared transactional limiter; do not place SQLite on a
+network filesystem. The Portal API keeps separate per-minute limits
+(`PORTAL_RATE_LIMIT_METADATA_PER_MINUTE`, `PORTAL_RATE_LIMIT_PREVIEW_PER_MINUTE`) plus
+concurrency leases (`PORTAL_PREVIEW_MAX_CONCURRENT`, `PORTAL_DOWNLOAD_MAX_CONCURRENT`).
 
 Structured `climate_platform.audit` events cover authenticated API requests and
 denials, including administrator metadata reads, identity, key ID, method, status,
@@ -121,3 +124,24 @@ during genuine contention; its cache/timeout behavior is unchanged.
 Stage 5 also scans the exact locally built API/worker image IDs and emits their SBOMs.
 See [checkpoint and local release validation gates](STAGE5_PRODUCTION_READINESS.md). A successful
 scan manifest is removed before a new run, so a failed scan cannot leave a stale PASS.
+
+## Monitor surface and metrics (2026-12-01)
+
+`/api/*` (serving data + alert ledger) now requires authentication: a valid API key in
+`X-API-Key`, or a Portal session when Portal is mounted. Set `MONITOR_AUTH_REQUIRED=false`
+only for an isolated loopback demo; the old unauthenticated surface exposed every serving
+dataset and allowed alert mutation by anyone who could reach the port.
+
+`GET /metrics` exposes a minimal Prometheus text payload (`climate_platform_ready`,
+`climate_platform_observations_total`). Keep it on the internal network; the sample
+`deploy/nginx.conf` allows only loopback.
+
+Production defaults were tightened: `RATE_LIMIT_PER_MINUTE=6000`,
+`DAILY_UPLOAD_QUOTA_BYTES=20 GiB`; Portal defaults align with the resource budget
+(120/60 metadata/preview requests per minute, 4 preview and 2 download concurrency).
+Raise them explicitly for a larger fleet.
+
+Object storage is MinIO/S3 only. There is no local object-storage backend; local disk holds
+SQLite registries and temporary/staging files. `REQUIRE_SSE_KMS` and `REQUIRE_OBJECT_LOCK`
+stay opt-in because they require the bucket to be provisioned first; enable both for a
+regulated production deployment.

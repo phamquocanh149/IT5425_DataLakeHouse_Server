@@ -59,7 +59,7 @@ def clean_day(site, day, rows):
         value = r["discharge_cfs"]
         if (value is None or not math.isfinite(value)) and not r["unexpected_unit"]:
             flags.add("invalid_numeric")
-        if r["unit"] not in {"ft3/s", "ft^3/s", "ft3/s", "cfs"}:
+        if r["unit"] not in {"ft3/s", "ft^3/s", "cfs"}:
             flags.add("unexpected_unit")
     values = {
         r["discharge_cfs"]

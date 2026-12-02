@@ -41,6 +41,7 @@ def main():
         S3_BUCKET_SILVER=project + "-silver",
         S3_BUCKET_GOLD=project + "-gold",
         S3_BUCKET_WAREHOUSE=project + "-warehouse",
+        S3_BUCKET_SERVING=project + "-serving",
     )
     scratch = ROOT / ".smoke"
     scratch.mkdir(exist_ok=True)
@@ -138,7 +139,8 @@ print(json.dumps(sorted(r['file_id'] for r in rows)))
             )
             buckets = {b["Name"] for b in admin.list_buckets()["Buckets"]}
             assert buckets == {
-                env["S3_BUCKET_" + name] for name in ("BRONZE", "SILVER", "GOLD", "WAREHOUSE")
+                env["S3_BUCKET_" + name]
+                for name in ("BRONZE", "SILVER", "GOLD", "WAREHOUSE", "SERVING")
             }
             for bucket in buckets:
                 assert admin.get_bucket_versioning(Bucket=bucket)["Status"] == "Enabled"

@@ -26,6 +26,11 @@ class PortalConfig(BaseSettings):
     bootstrap_password: str = ""
     demo: bool = False
     demo_accounts: dict[str, dict[str, str]] = Field(default_factory=dict)
+    # Production defaults aligned with the Portal API resource budget.
+    rate_limit_metadata_per_minute: int = Field(120, gt=0)
+    rate_limit_preview_per_minute: int = Field(60, gt=0)
+    preview_max_concurrent: int = Field(4, gt=0)
+    download_max_concurrent: int = Field(2, gt=0)
     session_idle_seconds: int = 1800
     session_max_seconds: int = 28800
     session_touch_seconds: int = 60

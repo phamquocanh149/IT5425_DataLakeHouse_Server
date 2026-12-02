@@ -27,7 +27,9 @@ def main():
         source.mkdir()
         os.environ.update(
             BASE_DIR=str(runtime),
-            STORAGE_BACKEND="local",
+            S3_ACCESS_KEY=os.environ.get("S3_ACCESS_KEY", "smoke-access"),
+            S3_SECRET_KEY=os.environ.get("S3_SECRET_KEY", "smoke-secret"),
+            S3_ENDPOINT=os.environ.get("S3_ENDPOINT", "http://127.0.0.1:9000"),
             DEBUG="False",
             API_KEYS="[]",
             ENABLE_STATIC_KEYS="True",

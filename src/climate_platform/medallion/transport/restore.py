@@ -8,6 +8,7 @@ the publisher reports progress instead of failing.
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -83,8 +84,30 @@ def restore_bundle(receipt, records, store, target, fmt: BundleFormat, log=print
     bronze = staging / "bronze"
     bronze.mkdir()
     bundle.restore(data["files"], parts, bronze)
-    if target.exists():
-        shutil.rmtree(target)
-    bronze.rename(target)
+    _swap_into_place(bronze, target)
     shutil.rmtree(staging, ignore_errors=True)
     return target
+
+
+def _swap_into_place(staged: Path, target: Path) -> None:
+    """Replace ``target`` with ``staged`` using renames, restoring on failure.
+
+    ``os.replace`` cannot overwrite a non-empty directory, so an existing target is moved
+    aside first. Both moves are atomic renames; if the second fails the original is put back,
+    so a crash never leaves the restore target half-deleted.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup = None
+    if target.exists() or target.is_symlink():
+        backup = target.parent / (target.name + ".previous")
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        os.replace(target, backup)
+    try:
+        os.replace(staged, target)
+    except BaseException:
+        if backup is not None and not target.exists():
+            os.replace(backup, target)
+        raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)

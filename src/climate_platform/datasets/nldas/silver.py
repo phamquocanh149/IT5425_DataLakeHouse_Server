@@ -46,7 +46,7 @@ def load_references(grid_path, calendar_path):
 
     coords = references.load_references_grid(grid_path)
     calendar = pd.read_csv(calendar_path, dtype=str)
-    if list(calendar.columns) != ["week_date"] or calendar.empty:
+    if "week_date" not in calendar.columns or calendar.empty:
         raise ValueError("Expected nonempty week_date reference calendar")
     dates = pd.DatetimeIndex(pd.to_datetime(calendar.week_date, format="%Y-%m-%d", errors="raise"))
     if dates.isna().any() or dates.has_duplicates or not dates.is_monotonic_increasing:

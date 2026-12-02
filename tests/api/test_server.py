@@ -55,7 +55,14 @@ def test_health_check(client):
     assert data["service"] == "climate-data-server"
 
 
-def test_upload_valid_csv(client, setup_test_environment):
+def test_metrics_endpoint(client):
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert "climate_platform_ready 1" in response.text
+    assert "climate_platform_observations_total" in response.text
+
+
+def test_upload_valid_csv(client, setup_test_environment, offline_object_store):
     """Test 3, 4, 5, 6: Upload valid CSV file, verify Bronze storage, SHA-256, and metadata."""
     csv_content = b"date,county_fips,d0,d1,d2,d3,d4\n2021-06-22,01001,15.2,5.1,0.0,0.0,0.0\n"
     expected_sha256 = hashlib.sha256(csv_content).hexdigest()
@@ -81,10 +88,9 @@ def test_upload_valid_csv(client, setup_test_environment):
     assert meta["size_bytes"] == len(csv_content)
     assert meta["status"] == "VERIFIED"
 
-    # Verify physical file existence in Bronze layer
-    stored_path = setup_test_environment / meta["stored_path"]
-    assert stored_path.exists()
-    assert stored_path.read_bytes() == csv_content
+    # Bronze bytes must be in the object store, addressed by the returned S3 key.
+    assert meta["stored_path"].startswith("s3://")
+    assert offline_object_store.data[meta["s3_object_key"]] == csv_content
 
     # Verify metadata JSON file on disk
     assert metadata_manager.db_path.exists()
@@ -187,7 +193,7 @@ def test_authentication_enforcement(client):
     assert client.get("/uploads").status_code == 401
 
 
-def test_path_traversal_filename_sanitized(client, setup_test_environment):
+def test_path_traversal_filename_sanitized(client, setup_test_environment, offline_object_store):
     """Test 11: Filename with path traversal sequences cannot escape Bronze directory."""
     dangerous_filename = "../../../../../windows_system.ini"
     file_content = b"safe_climate_data_stream_line1\n"
@@ -206,10 +212,11 @@ def test_path_traversal_filename_sanitized(client, setup_test_environment):
     assert "/" not in meta["original_filename"]
     assert "\\" not in meta["original_filename"]
 
-    # Must be safely located inside bronze path
-    stored_full_path = setup_test_environment / meta["stored_path"]
-    assert stored_full_path.exists()
-    assert (setup_test_environment / "data_lake" / "bronze" / "nldas") in stored_full_path.parents
+    # Must be safely addressed inside the Bronze key layout, never a caller-controlled path.
+    key = meta["s3_object_key"]
+    assert key.startswith("source=nldas/")
+    assert ".." not in key
+    assert offline_object_store.data[key] == file_content
 
 
 def test_interrupted_upload_cleanup(monkeypatch, setup_test_environment):
@@ -269,3 +276,39 @@ def test_list_uploads_endpoint(client):
     items_usdm = res_usdm.json()
     assert len(items_usdm) == 1
     assert items_usdm[0]["source"] == "usdm"
+
+
+def test_list_uploads_pagination(client):
+    """GET /uploads paginates with limit/offset and reports total via X-Total-Count."""
+    for index in range(3):
+        response = client.post(
+            "/upload",
+            headers={"X-API-Key": VALID_KEY_CLIENT01},
+            data={"source": "usdm", "source_date": f"2021-06-2{index}"},
+            files={"file": (f"usdm_{index}.csv", f"col1\n{index}\n".encode(), "text/csv")},
+        )
+        assert response.status_code == 200
+
+    first = client.get("/uploads?limit=2&offset=0", headers={"X-API-Key": VALID_KEY_CLIENT01})
+    assert first.status_code == 200
+    assert first.headers["x-total-count"] == "3"
+    assert len(first.json()) == 2
+
+    second = client.get("/uploads?limit=2&offset=2", headers={"X-API-Key": VALID_KEY_CLIENT01})
+    assert second.status_code == 200
+    assert second.headers["x-total-count"] == "3"
+    assert len(second.json()) == 1
+
+    # No params keeps the historical full-list contract, newest first.
+    full = client.get("/uploads", headers={"X-API-Key": VALID_KEY_CLIENT01})
+    assert full.status_code == 200
+    assert full.headers["x-total-count"] == "3"
+    assert len(full.json()) == 3
+    ids = [item["file_id"] for item in full.json()]
+    assert ids[:2] == [item["file_id"] for item in first.json()]
+    assert [ids[2]] == [item["file_id"] for item in second.json()]
+
+    # Out-of-range limit is a validation error, not a silent clamp.
+    assert (
+        client.get("/uploads?limit=0", headers={"X-API-Key": VALID_KEY_CLIENT01}).status_code == 422
+    )

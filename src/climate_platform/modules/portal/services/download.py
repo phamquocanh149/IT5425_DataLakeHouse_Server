@@ -35,7 +35,8 @@ def download(store, config, user_id, ctx, sid, aid):
         raise PortalError(416, "RANGE_NOT_SUPPORTED")
     if item["size_bytes"] > 128 * 1024 * 1024:
         raise PortalError(413, "DOWNLOAD_TOO_LARGE")
-    lease = store.acquire(user_id, "download", 2, 65)
+    lease = store.acquire(user_id, "download", config.download_max_concurrent, 65)
+    stream = None
     try:
         path = contained(rel.path, item["path"])
         stream = path.open("rb")
@@ -43,10 +44,11 @@ def download(store, config, user_id, ctx, sid, aid):
             hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]
             or path.stat().st_size != item["size_bytes"]
         ):
-            stream.close()
             raise PortalError(503, "ARTIFACT_UNAVAILABLE")
         stream.seek(0)
     except Exception:
+        if stream is not None:
+            stream.close()
         store.release(lease)
         raise
     actor = user_id
@@ -74,7 +76,8 @@ def download(store, config, user_id, ctx, sid, aid):
                 request_id=ctx.request_id,
             )
 
-    name = f"USDM_{obs['source_date']}_{layer}_r{obs['revision']}.{item['format']}"
+    source = str(obs.get("source") or "usdm").upper()
+    name = f"{source}_{obs['source_date']}_{layer}_r{obs['revision']}.{item['format']}"
     return DownloadResult(
         chunks=chunks(),
         media_type=FORMAT_MEDIA[item["format"]],

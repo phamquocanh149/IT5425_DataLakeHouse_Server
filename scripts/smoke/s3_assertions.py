@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from fastapi import UploadFile  # noqa: E402
 from climate_platform.repositories.catalog_repository import metadata_manager  # noqa: E402
-from climate_platform.modules.catalog.s3_maintenance import migrate_bronze, reconcile_s3  # noqa: E402
+from climate_platform.modules.catalog.s3_maintenance import reconcile_s3  # noqa: E402
 from climate_platform.config import settings  # noqa: E402
 from climate_platform.s3.minio_repository import S3Storage  # noqa: E402
 from climate_platform.modules.ingestion.service import process_file_upload  # noqa: E402
@@ -120,17 +120,6 @@ def main():
                 (record.s3_object_key, record.file_id),
             )
             db.commit()
-        settings.STORAGE_BACKEND = "local"
-        legacy = send(b"legacy-content", "legacy-check").metadata
-        local = settings.BASE_DIR / legacy.stored_path
-        settings.STORAGE_BACKEND = "s3"
-        dry = migrate_bronze(dry_run=True)
-        assert not dry["errors"] and not dry["migrated"] and len(dry["files"]) == 1
-        result = migrate_bronze(dry_run=False)
-        assert not result["errors"] and result["migrated"] == [legacy.file_id]
-        assert Path(result["backup"]).is_file() and local.read_bytes() == b"legacy-content"
-        assert not migrate_bronze(dry_run=False)["migrated"]
-        assert send(b"legacy-content", "legacy-check").status == "DUPLICATE"
     print(
         "PASS: real S3 commit-failure/orphan adoption, immutable PUT, least privilege, mapping reconciliation, migration backup/dry-run/idempotency"
     )

@@ -78,7 +78,7 @@ def test_observations_revisions_and_blobs(client):
     day2 = send(client, day="2021-06-23").json()["metadata"]
     other_source = send(client, source="noaa").json()["metadata"]
     assert len({first["file_id"], day2["file_id"], other_source["file_id"]}) == 3
-    assert first["stored_path"] == day2["stored_path"] == other_source["stored_path"]
+    assert first["sha256"] == day2["sha256"] == other_source["sha256"]
     revision = send(client, content=b"changed mock data").json()["metadata"]
     assert revision["revision"] == 2 and revision["previous_file_id"] == first["file_id"]
     assert metadata_manager.get_by_file_id(first["file_id"]).is_current is False
@@ -112,7 +112,7 @@ def test_concurrent_identical_requests(setup_test_environment):
     assert len(metadata_manager.list_all()) == 1
 
 
-def test_registry_failure_and_orphan_recovery(client, monkeypatch):
+def test_registry_failure_and_orphan_recovery(client, monkeypatch, offline_object_store):
     original = metadata_manager._insert
 
     def fail(*args):
@@ -123,22 +123,20 @@ def test_registry_failure_and_orphan_recovery(client, monkeypatch):
         send(client)
     assert not metadata_manager.list_all()
     report = reconcile(checksum=True)
-    assert len(report["orphan_files"]) == 1
-    raw = settings.BASE_DIR / report["orphan_files"][0]
-    before = raw.read_bytes()
+    assert len(report["orphan_objects"]) == 1
+    orphan_key = report["orphan_objects"][0]
+    before = offline_object_store.data[orphan_key]
     monkeypatch.setattr(metadata_manager, "_insert", original)
     assert send(client).json()["status"] == "VERIFIED"
-    assert raw.read_bytes() == before
-    assert not reconcile()["orphan_files"]
+    assert offline_object_store.data[orphan_key] == before
+    assert not reconcile()["orphan_objects"]
 
 
-def test_file_publish_failure_never_verifies(client, monkeypatch):
-    import climate_platform.s3.local_repository as registry
-
+def test_file_publish_failure_never_verifies(client, monkeypatch, offline_object_store):
     def fail(*args):
-        raise OSError("simulated disk failure")
+        raise OSError("simulated storage failure")
 
-    monkeypatch.setattr(registry.os, "replace", fail)
+    monkeypatch.setattr(offline_object_store, "publish", fail)
     with pytest.raises(OSError):
         send(client)
     assert metadata_manager.list_all() == []
@@ -160,22 +158,21 @@ def test_registry_commit_failure_rolls_back(client, monkeypatch):
         with pytest.raises(sqlite3.OperationalError):
             send(client)
     assert metadata_manager.list_all() == []
-    assert reconcile()["orphan_files"]
+    assert reconcile()["orphan_objects"]
     assert send(client).json()["status"] == "VERIFIED"
 
 
-def test_reconcile_missing_corrupt_and_temporary(client):
+def test_reconcile_missing_corrupt_and_temporary(client, offline_object_store):
     meta = send(client).json()["metadata"]
-    path = settings.BASE_DIR / meta["stored_path"]
-    original = path.read_bytes()
-    path.write_bytes(b"corrupt")
-    (settings.temp_path / "old.tmp").write_bytes(b"interrupted")
+    key = meta["s3_object_key"]
+    original = offline_object_store.data[key]
+    offline_object_store.data[key] = b"corrupt"
     report = reconcile(checksum=True, repair=True)
-    assert report["corrupt"] == [meta["file_id"]] and report["temporary_files"] == ["old.tmp"]
+    assert report["corrupt"] == [meta["file_id"]]
     assert send(client).status_code == 503
-    path.unlink()
+    del offline_object_store.data[key]
     assert reconcile(repair=True)["missing"] == [meta["file_id"]]
-    path.write_bytes(original)
+    offline_object_store.data[key] = original
     assert reconcile(repair=True)["repaired_status"] == [meta["file_id"]]
     assert send(client).json()["status"] == "DUPLICATE"
 

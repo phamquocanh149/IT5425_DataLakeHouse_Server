@@ -67,19 +67,21 @@ File này chỉ giữ **rules/convention** để làm việc trong repo. Plan, r
   │   ├── cli.py                 # Console entry points
   │   ├── common/                # Cross-cutting: errors, middleware, pipes, interceptors, clock, console
   │   ├── medallion/             # Chuẩn phân tầng Bronze→Silver→Gold: contracts/paths/io/lock/publisher/gate/runner + transport/ (export→bundle→upload→restore)
+  │   ├── serving/               # Precompute đọc tối ưu cho dashboard: catalog/grid/feeds/usdm/hourly cells/publish (climate-serving)
   │   ├── modules/               # Feature modules (controller/service/repository/dto)
   │   │   ├── system/            # /livez /readyz /health + readiness probe
   │   │   ├── auth/              # Authentication + session
   │   │   ├── authorization/     # Phân quyền (guards/policy/grants)
   │   │   ├── ingestion/         # Validation và luồng ingest → Bronze
-  │   │   ├── storage/           # Object storage repository (MinIO/S3 + local Bronze)
+  │   │   ├── storage/           # (đã gỡ) dùng s3/ — MinIO/S3 là object store duy nhất
   │   │   ├── catalog/           # Registry SQLite + maintenance/reconcile
   │   │   ├── processing/        # Processor engine + registry (publisher re-export từ medallion)
+  │   │   ├── monitor/           # Monitoring API /api/* (serving reader + alert ledger)
   │   │   └── portal/            # Portal API (opt-in)
   │   └── datasets/              # Plugin dataset — mỗi dataset chia tầng một-việc
 │       ├── noaa/              # spec/paths/validation/bronze/gate/silver/gold/pipeline/processor/workspace (bundle transport)
 │       ├── usgs/              # bronze/config/store/validate/export/workspace/bundle/upload/publish/preprocess/silver/weekly/gold/gate/pipeline/processor (Bronze từ Client)
-│       ├── nldas/             # bronze/silver/gold/gate/pipeline/processor/workspace (bundle transport)
+│       ├── nldas/             # bronze/silver/gold/gate/pipeline/processor/workspace/hourly (bundle transport)
 │       └── usdm/              # bronze/worker/publisher/recipe/warehouse/pipeline/processor/workspace (+ science/resources byte-pinned)
   ├── tests/                     # Unit/component tests và integration/
   ├── warehouse/                 # Vùng warehouse/runtime
@@ -97,8 +99,9 @@ File này chỉ giữ **rules/convention** để làm việc trong repo. Plan, r
 - **Tầng dữ liệu ở cấp package** (SQLAlchemy): entity ORM ở `entity/`, repository SQL ở
   `repositories/` (`catalog_repository.py`, `auth_repository.py`, `authorization_repository.py`,
   `control_repository.py`, `access_repository.py`, `warehouse_repository.py`, `releases.py`,
-  `database.py`), object storage (MinIO/S3 + local Bronze) ở `s3/`. Các `modules/*/repositories/`
-  và `modules/storage/` cũ đã được gỡ bỏ.
+  `database.py`), object storage (MinIO/S3 only) ở `s3/`. Không còn backend local
+  (`STORAGE_BACKEND=local` đã bị xóa); SQLite và temp/staging vẫn ở local disk. Các
+  `modules/*/repositories/` và `modules/storage/` cũ đã được gỡ bỏ.
 - **Chưa thêm** Kafka/Airflow/DuckDB hoặc broker chỉ để khớp tên dự án.
 
 ## Frontend — đã migrate, ngoài phạm vi repo này

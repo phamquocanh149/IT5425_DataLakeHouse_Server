@@ -2,7 +2,17 @@
 
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 
 from climate_platform.entity.view import FileMetadata
 from climate_platform.modules.authorization.services.policy import allowed_sources
@@ -50,14 +60,28 @@ def ingestion_router(service, get_current_client, authorize_upload) -> APIRouter
         response_model=List[FileMetadata],
     )
     async def list_uploads(
+        response: Response,
         source: Optional[str] = Query(
             None, description="Optional filter by source (usdm, noaa, usgs, nldas)"
         ),
+        limit: Optional[int] = Query(
+            None, ge=1, le=500, description="Optional maximum results per page (1-500)"
+        ),
+        offset: int = Query(0, ge=0, description="Number of results to skip before the page"),
         client_id: str = Depends(get_current_client),
     ):
-        """Returns the list of all verified ingested files with metadata. Requires client authentication."""
-        if client_id != "admin" and source and source not in allowed_sources(client_id):
+        """Returns verified ingested files, newest first. Requires client authentication.
+
+        Omitting ``limit`` returns the full list (the historical contract); passing
+        ``limit``/``offset`` paginates. The total matching count is always exposed in the
+        ``X-Total-Count`` response header.
+        """
+        # Sources are stored lowercase; normalize so ``?source=USDM`` behaves like ``?source=usdm``.
+        normalized = source.strip().lower() if source else source
+        if client_id != "admin" and normalized and normalized not in allowed_sources(client_id):
             raise HTTPException(403, "Source is not authorized")
-        return await service.list_uploads(client_id, source)
+        items, total = await service.list_uploads(client_id, normalized, limit=limit, offset=offset)
+        response.headers["X-Total-Count"] = str(total)
+        return items
 
     return router

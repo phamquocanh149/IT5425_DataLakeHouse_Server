@@ -24,7 +24,6 @@ def main():
     password = uuid.uuid4().hex
     base = {
         "DEBUG": "False",
-        "STORAGE_BACKEND": "s3",
         "S3_BUCKET_BRONZE": "drill-bronze",
         "S3_ACCESS_KEY": "drill-root",
         "S3_SECRET_KEY": password,

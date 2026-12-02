@@ -3,7 +3,10 @@
 import os
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 from uuid import uuid4
+
+import pytest
 
 # Resolve the package from the checkout even without an editable install in local runs.
 _SRC = Path(__file__).resolve().parents[1] / "src"
@@ -19,7 +22,9 @@ def pytest_configure(config):
 
 
 os.environ.update(
-    STORAGE_BACKEND="local",
+    S3_ACCESS_KEY="test-only-access",
+    S3_SECRET_KEY="test-only-secret",
+    S3_ENDPOINT="http://127.0.0.1:9000",
     API_KEYS="[]",
     ENABLE_STATIC_KEYS="True",
     REQUIRE_SSE_KMS="False",
@@ -37,3 +42,31 @@ os.environ.update(
     ENABLE_LEGACY_KEYS="False",
     COLLECTOR_SOURCES='["usdm","noaa","usgs","nldas"]',
 )
+
+
+@pytest.fixture(autouse=True)
+def disable_serving_auto_refresh(monkeypatch):
+    """Publishers must not rebuild the real serving tree during tests (no host side effects)."""
+    from climate_platform.config import settings
+
+    monkeypatch.setattr(settings, "SERVING_AUTO_REFRESH", False)
+
+
+@pytest.fixture(autouse=True)
+def offline_object_store(monkeypatch):
+    """Replace MinIO with an in-memory store and a healthy S3 probe for offline tests."""
+    from botocore.exceptions import ClientError
+
+    from tests.support.fake_s3 import FakeS3
+
+    store = FakeS3()
+    monkeypatch.setattr("climate_platform.s3.minio_repository.S3Storage", lambda: store)
+
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.get_bucket_versioning.return_value = {"Status": "Enabled"}
+    client.get_bucket_policy.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchBucketPolicy"}}, "GetBucketPolicy"
+    )
+    monkeypatch.setattr("climate_platform.modules.system.readiness.s3_probe_client", lambda: client)
+    return store

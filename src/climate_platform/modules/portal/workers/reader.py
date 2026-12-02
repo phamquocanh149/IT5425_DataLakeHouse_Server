@@ -23,4 +23,8 @@ def bounded_read(job, timeout=5):
         raise PortalError(413, "PREVIEW_TOO_LARGE")
     if result.returncode:
         raise PortalError(503, "READER_UNAVAILABLE")
-    return json.loads(result.stdout)
+    try:
+        # A killed/partial worker can exit 0 with empty or truncated stdout.
+        return json.loads(result.stdout)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise PortalError(503, "READER_UNAVAILABLE") from None

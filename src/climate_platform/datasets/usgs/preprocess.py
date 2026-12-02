@@ -116,7 +116,7 @@ def audit_raw(config):
             issues.append({"path": str(path), "error": str(exc)})
     if checked == 0:
         issues.append({"error": "No archived raw responses found"})
-    store = Store(config)
+    store = Store(config, read_only=True)
     try:
         for job in store.db.execute("SELECT * FROM jobs WHERE status IN ('complete','empty')"):
             archive = root / "raw" / "daily" / job["site"] / str(job["year"])
@@ -171,7 +171,7 @@ def preprocess(config, max_donors=20):
     if manual.exists():
         manifest["manual_comparison_completed"] = bool(json.loads(manual.read_text()).get("passed"))
     write_json_atomic(run / "manifest.json", manifest)
-    store = Store(config)
+    store = Store(config, read_only=True)
     stage = sqlite3.connect(run / "working.sqlite")
     stage.execute(
         "CREATE TABLE daily(site TEXT, date TEXT, value REAL, ids TEXT, PRIMARY KEY(date,site))"

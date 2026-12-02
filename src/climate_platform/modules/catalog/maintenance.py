@@ -5,12 +5,12 @@ import shutil
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import and_, insert, or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from climate_platform.common.hashing import file_hash
 from climate_platform.config import settings
-from climate_platform.entity.registry import ContentBlob, Observation, RecoveryReport
+from climate_platform.entity.registry import ContentBlob, Observation
 from climate_platform.entity.view import FileMetadata
 from climate_platform.repositories.catalog_repository import metadata_manager
 
@@ -130,61 +130,7 @@ def migrate_json(manager=metadata_manager):
 
 
 def reconcile(manager=metadata_manager, *, checksum=False, repair=False):
-    if settings.STORAGE_BACKEND == "s3":
-        from climate_platform.modules.catalog.s3_maintenance import reconcile_s3
+    """Reconcile the registry against MinIO/S3 (the only data store)."""
+    from climate_platform.modules.catalog.s3_maintenance import reconcile_s3
 
-        return reconcile_s3(manager, repair=repair)
-    report = {
-        "temporary_files": [],
-        "orphan_files": [],
-        "missing": [],
-        "corrupt": [],
-        "unsafe_paths": [],
-        "repaired_status": [],
-    }
-    with manager.connection() as db:
-        db.execute("BEGIN IMMEDIATE")
-        known = set()
-        for row in db.execute(select(Observation)).mappings().all():
-            try:
-                path = manager.resolve_raw(row["stored_path"])
-            except ValueError:
-                report["unsafe_paths"].append(row["file_id"])
-                continue
-            known.add(path)
-            state = "VERIFIED"
-            if not path.is_file():
-                state = "MISSING"
-                report["missing"].append(row["file_id"])
-            elif path.stat().st_size != row["size_bytes"] or (
-                (checksum or repair) and file_hash(path) != row["sha256"]
-            ):
-                state = "CORRUPT"
-                report["corrupt"].append(row["file_id"])
-            if repair and state != row["status"]:
-                db.execute(
-                    update(Observation)
-                    .where(Observation.file_id == row["file_id"])
-                    .values(
-                        status=state,
-                        error_message=None if state == "VERIFIED" else "Reconciliation: " + state,
-                    )
-                )
-                report["repaired_status"].append(row["file_id"])
-        report["orphan_files"] = [
-            p.relative_to(settings.BASE_DIR).as_posix()
-            for p in settings.bronze_path.rglob("*")
-            if p.is_file() and p.name != ".gitkeep" and p.resolve() not in known
-        ]
-        report["temporary_files"] = [
-            p.name for p in settings.temp_path.glob("*") if p.is_file() and p.name != ".gitkeep"
-        ]
-        db.execute(
-            insert(RecoveryReport).values(
-                report_id=uuid.uuid4().hex,
-                created_at=datetime.now(timezone.utc).isoformat(),
-                report_json=json.dumps(report),
-            )
-        )
-        db.commit()
-    return report
+    return reconcile_s3(manager, repair=repair)

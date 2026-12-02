@@ -161,6 +161,8 @@ class UsdmPublisher:
             and record.s3_object_key
         ]
         result.bronze_records = len(current)
+        eligible = [record for record in current if record.s3_bucket == bronze_store.bucket]
+        result.bronze_records = len(eligible)
         cache_root = Path(cache_root)
         uploads = cache_root / "uploads"
         source_root = cache_root / "source"
@@ -173,12 +175,12 @@ class UsdmPublisher:
         with medallion_lock(
             cache_root / "publish.lock", f"USDM publisher already running ({cache_root})"
         ):
-            manifests = transport_restore.manifest_records(current, usdm_workspace.format())
+            manifests = transport_restore.manifest_records(eligible, usdm_workspace.format())
             if manifests:
                 try:
                     transport_restore.restore_bundle(
                         max(manifests, key=record_order),
-                        current,
+                        eligible,
                         bronze_store,
                         uploads,
                         usdm_workspace.format(),
@@ -193,9 +195,9 @@ class UsdmPublisher:
             else:
                 try:
                     result.bronze_downloaded, result.bronze_cached = download_records(
-                        current, bronze_store, target_for, log=log
+                        eligible, bronze_store, target_for, log=log
                     )
-                    prune_cache(uploads, record_targets(current, bronze_store, target_for))
+                    prune_cache(uploads, record_targets(eligible, bronze_store, target_for))
                 except Exception as exc:
                     result.failures["bronze_sync"] = f"{type(exc).__name__}: {exc}"
                     return [], result
@@ -217,7 +219,7 @@ class UsdmPublisher:
             # The Client already owns these Bronze rows; reuse them for build lineage
             # instead of re-registering the same dataset under a replay identity.
             records_by_date = {}
-            for record in sorted(current, key=record_order):
+            for record in sorted(eligible, key=record_order):
                 day = _weekly_record_date(record)
                 if day is not None:
                     records_by_date[day] = record
@@ -237,6 +239,21 @@ class UsdmPublisher:
             result.details = report
             if report["failed"]:
                 result.failures["pipeline"] = f"{report['failed']} week(s) failed"
+            from climate_platform.config import settings
+
+            if result.ready and not result.failures and settings.SERVING_AUTO_REFRESH:
+                try:
+                    from climate_platform.serving.trigger import maybe_refresh
+
+                    result.details["serving"] = maybe_refresh(
+                        "usdm",
+                        fingerprint_paths=[grid],
+                        serving_dir=settings.serving_path,
+                        usdmfinal=str(grid),
+                        log=log,
+                    )
+                except Exception as exc:
+                    result.details["serving"] = {"error": f"{type(exc).__name__}: {exc}"}
             artifacts = []
             if report["succeeded"] or report["skipped"]:
                 # product_path already stores source=usdm below each layer; strip it from the

@@ -24,7 +24,6 @@ def pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "BASE_DIR", runtime)
     monkeypatch.setattr(settings, "METADATA_DIR", "metadata")
     monkeypatch.setattr(settings, "DATA_LAKE_DIR", "data_lake")
-    monkeypatch.setattr(settings, "STORAGE_BACKEND", "local")
 
     def worker(python, args):
         args = list(map(str, args))
@@ -137,9 +136,10 @@ def test_corrupt_product_fails_closed(pipeline):
     assert counts(pipeline[1]) == (1, 1)
 
 
-def test_corrupt_bronze_fails_closed(pipeline):
+def test_corrupt_bronze_fails_closed(pipeline, offline_object_store):
     run(pipeline)
-    next(settings.bronze_path.rglob("payload")).write_bytes(b"corrupt")
+    key = next(iter(offline_object_store.data))
+    offline_object_store.data[key] = b"corrupt"
     assert run(pipeline)["failed"] == 1
     assert counts(pipeline[1]) == (1, 1)
 

@@ -85,7 +85,8 @@ class NldasPublisher:
             and record.is_current
             and record.s3_object_key
         ]
-        result.bronze_records = len(current)
+        eligible = [record for record in current if record.s3_bucket == bronze_store.bucket]
+        result.bronze_records = len(eligible)
         cache_root = Path(cache_root)
         bronze_root = cache_root / "bronze"
         silver_root = cache_root / "silver"
@@ -96,12 +97,12 @@ class NldasPublisher:
         with medallion_lock(
             cache_root / "publish.lock", f"NLDAS publisher already running ({cache_root})"
         ):
-            manifests = transport_restore.manifest_records(current, nldas_workspace.format())
+            manifests = transport_restore.manifest_records(eligible, nldas_workspace.format())
             if manifests:
                 try:
                     transport_restore.restore_bundle(
                         max(manifests, key=record_order),
-                        current,
+                        eligible,
                         bronze_store,
                         bronze_root,
                         nldas_workspace.format(),
@@ -116,7 +117,7 @@ class NldasPublisher:
             else:
                 try:
                     result.bronze_downloaded, result.bronze_cached = sync_bronze(
-                        current, bronze_store, bronze_root, log
+                        eligible, bronze_store, bronze_root, log
                     )
                 except Exception as exc:
                     result.failures["bronze_sync"] = f"{type(exc).__name__}: {exc}"
