@@ -334,6 +334,28 @@ medallion:
 > `hourly-silver` (Bronze `.nc` → Silver, cần `xarray`/`netCDF4`) **ngoài phạm vi** lớp Dagster
 > này; chạy bằng `build_serving.py hourly-silver` trên worker có `requirements-nldas.txt`.
 
+### Warehouse (Gold → `climate-warehouse`)
+
+Asset `warehouse_gold` (`orchestration/warehouse.py`) ghép 4 Gold thành bảng tuần
+`(week_date, grid_id)` bằng package `climate_platform.datamart`, ghi
+`gold_merged.{csv,parquet,manifest.json}` rồi upload snapshot lên bucket `climate-warehouse`:
+
+- **Input**: cache local `MEDALLION_PUBLISH_CACHE_ROOT` (cùng nguồn serving). Resolver
+  `datamart/cache.py` ánh xạ `nldas/gold`, `noaa/gold`, `usdm/products`, bundle USGS mới nhất
+  sang `GoldRoots`; không tải từ S3.
+- **Điều kiện**: chỉ build khi cả 4 nguồn có mặt và phủ cùng các tuần thứ Ba (`strict`). Thiếu
+  dữ liệu → asset trả `WAITING` (không fail schedule); input không đổi → `SKIPPED` theo
+  fingerprint `(path, size, mtime-ns)` lưu ở `_warehouse_build_state.json`.
+- **Output key**: `snapshots/gold_merged/build=<utc>/{csv,parquet,manifest.json}` (data trước,
+  manifest sau) + pointer `snapshots/gold_merged/current.json`; upload qua `LayerStore` nên
+  checksum/size được verify. Ghi local tại `WAREHOUSE_OUTPUT_DIR` (Compose:
+  `/worker-cache/warehouse`).
+- **Jobs/schedule**: `warehouse_publish_all` (schedule phút `4-59/5`, chỉ warehouse),
+  `warehouse_backfill_all` (medallion + serving + warehouse cho backfill tay). Lock build là
+  `.warehouse-build.lock` (non-blocking; run trùng trả `BUSY`).
+- **Quyền**: user medallion cần Get/Put trên `climate-warehouse`
+  (`scripts/ops/minio-init.sh`); CLI local là `climate-datamart-build`.
+
 ### Lệnh thủ công
 
 ```bash
@@ -344,9 +366,15 @@ python scripts/process_data/serving/build_serving.py feeds --usgs-gold <gold_run
 # Publish snapshot đang active lên bucket climate-serving
 python scripts/process_data/serving/build_serving.py publish
 
-# Dagster: rebuild serving (backstop) hoặc backfill medallion+serving
+# Warehouse: merge Gold -> tuần; --allow-missing-weeks để lấy phần giao thay vì chờ đủ 4 nguồn
+climate-datamart-build --json
+climate-datamart-build --allow-missing-weeks --overwrite
+
+# Dagster: rebuild serving (backstop) hoặc backfill medallion+serving+warehouse
 dagster job launch -j serving_publish_all
-dagster job launch -j serving_backfill_all   # kèm run config ops.*.config.force=true nếu cần
+dagster job launch -j serving_backfill_all     # kèm run config ops.*.config.force=true nếu cần
+dagster job launch -j warehouse_publish_all
+dagster job launch -j warehouse_backfill_all
 ```
 
 ### Rollback / retention

@@ -255,3 +255,30 @@ Test: `tests/serving/` (grammar/catalog/observations/builder khi có pandas), `t
 (ledger + rules + HTTP `/api/*` + service fallback). Alert engine 14 luật và nối
 `build_feed_tables` đã có code; việc còn lại là **môi trường**: reset volume, crawl/ingest lại
 nguồn rồi chạy `build_serving.py` (xem checklist BUCKET_DESIGN mục 13).
+
+## Warehouse Gold → `climate-warehouse` (2026-12-02)
+
+Package `datamart/` ghép 4 Gold (NLDAS/NOAA/USDM/USGS) thành bảng tuần
+`(week_date, grid_id)`, ghi `gold_merged.{csv,parquet,manifest.json}` + `_complete.json`
+(atomic, checksum trong manifest). Vị trí code:
+
+- `datamart/spec.py` — grain, cột nguồn/đầu ra, hằng số.
+- `datamart/readers.py` — đọc/kiểm tra Gold từng nguồn (pandas lazy).
+- `datamart/merge.py` — join thuần một năm Gold → grain tham chiếu.
+- `datamart/pipeline.py` — `plan`/`build` theo năm, ghi atomic, manifest + completion marker.
+- `datamart/paths.py` — `GoldRoots` (default `data_lake/gold/<source>`) + `build_output_dir()`
+  (`WAREHOUSE_OUTPUT_DIR` → `settings.warehouse_path`).
+- `datamart/cache.py` — ánh xạ cache publisher (`MEDALLION_PUBLISH_CACHE_ROOT/<source>`) sang
+  `GoldRoots` cho asset Dagster; trả `ready=False` thay vì raise khi thiếu nguồn.
+- `datamart/publish.py` — upload snapshot `snapshots/gold_merged/build=<utc>/` + pointer
+  `current.json` lên bucket `climate-warehouse` qua `LayerStore`.
+- `datamart/cli.py` + `cli.py::datamart_build` — entry `climate-datamart-build`.
+- `orchestration/warehouse.py` — asset Dagster `warehouse_gold` (WAITING/SKIPPED/BUSY theo
+  fingerprint + lock `.warehouse-build.lock`), job `warehouse_publish_all` /
+  `warehouse_backfill_all`, schedule phút `4-59/5`.
+- `config.py` — `S3_BUCKET_WAREHOUSE`; `compose.yaml` — env + `WAREHOUSE_OUTPUT_DIR`; policy
+  Get/Put warehouse trong `scripts/ops/minio-init.sh`.
+- `requirements-datamart.txt` / extra `datamart` — pandas/pyarrow tối thiểu.
+
+Test: `tests/orchestration/test_warehouse_assets.py` (asset graph, cache→roots, publish key
+order, WAITING/SKIPPED/build+publish).

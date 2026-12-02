@@ -1,8 +1,8 @@
-# Dagster code location — medallion + serving
+# Dagster code location — medallion + serving + warehouse
 
 Code location: `src/climate_platform/orchestration/definitions.py` (loads
-`orchestration/serving.py` for the serving layer). `dagster-code` runs it via gRPC; the
-webserver/daemon read `workspace.yaml` and persist run history under `dagster-home`.
+`orchestration/serving.py` and `orchestration/warehouse.py`). `dagster-code` runs it via gRPC;
+the webserver/daemon read `workspace.yaml` and persist run history under `dagster-home`.
 
 ## Assets
 
@@ -12,13 +12,16 @@ webserver/daemon read `workspace.yaml` and persist run history under `dagster-ho
 | `{source}` | `{source}_medallion` → `{source}_silver`, `{source}_gold` | medallion publish to MinIO |
 | `serving` | `serving_catalog`, `serving_grid` | shared prerequisites (no medallion dep) |
 | `serving` | `serving_feeds_{nldas,noaa,usdm,usgs}` | deps on `{source}_silver`/`{source}_gold` + grid + catalog |
+| `warehouse` | `warehouse_gold` | deps on every `{source}_gold`; merges Gold → weekly warehouse, publishes to `climate-warehouse` |
 
 ## Input source (decision A)
 
-Serving assets read the **local medallion cache** (`MEDALLION_PUBLISH_CACHE_ROOT`, Compose:
-`/worker-cache`, volume `medallion-cache`) — the same Silver/Gold the publisher fast path reads.
-No S3 download and no raw Bronze at request time. Resolution lives in
-`src/climate_platform/serving/inputs.py`.
+Serving and warehouse assets read the **local medallion cache**
+(`MEDALLION_PUBLISH_CACHE_ROOT`, Compose: `/worker-cache`, volume `medallion-cache`) — the same
+Silver/Gold the publisher fast path reads. No S3 download and no raw Bronze at request time.
+Resolution lives in `src/climate_platform/serving/inputs.py` (serving) and
+`src/climate_platform/datamart/cache.py` (warehouse). The warehouse working copy is written to
+`WAREHOUSE_OUTPUT_DIR` (Compose: `/worker-cache/warehouse`), not the ephemeral `BASE_DIR/warehouse`.
 
 ## Hybrid vs Dagster-only
 
@@ -36,8 +39,30 @@ No S3 download and no raw Bronze at request time. Resolution lives in
 | `serving_publish_all` | serving only | `serving_schedule` minutes `2-57/5` (skips unchanged input) |
 | `serving_publish_{source}` | one source's serving | manual per-source rebuild |
 | `serving_backfill_all` | medallion + serving | manual/backfill; set `config.force=true` to rebuild |
+| `warehouse_publish_all` | warehouse only | `warehouse_schedule` minutes `4-59/5` (waits/skips) |
+| `warehouse_backfill_all` | medallion + serving + warehouse | manual/backfill; set `config.force=true` to rebuild |
 
-Serving assets use non-data `deps=`, so a serving-only job does **not** re-run the medallion.
+Serving and warehouse assets use non-data `deps=`, so a serving/warehouse-only job does **not**
+re-run the medallion.
+
+## Warehouse (Gold → `climate-warehouse`)
+
+`warehouse_gold` calls `climate_platform.datamart` to join NLDAS/NOAA/USDM/USGS Gold into one
+weekly `(week_date, grid_id)` table, writing `gold_merged.{csv,parquet,manifest.json}`, then
+uploads an immutable snapshot to `snapshots/gold_merged/build=<utc>/` (data first, manifest last)
+and flips `snapshots/gold_merged/current.json` with
+`src/climate_platform/datamart/publish.py`. It behaves as a reconciler:
+
+- **WAITING** while any source is missing from the cache or the sources do not share the same
+  Tuesday weeks (`strict`); the run succeeds with metadata, so the schedule does not fail.
+- **SKIPPED** when the `(path, size, mtime-ns)` fingerprint of the four roots matches the last
+  successful build and its snapshot was published.
+- Build runs under the non-blocking `.warehouse-build.lock`; concurrent schedule runs return
+  **BUSY** and rely on retries. S3 upload errors are not swallowed (Dagster retries them).
+
+The medallion publish user must hold Get/Put on the warehouse bucket (`scripts/ops/minio-init.sh`).
+The CLI equivalent is `climate-datamart-build` (`--allow-missing-weeks` builds the intersection
+instead of waiting for a common calendar).
 
 ## Idempotency, locking and zero-downtime
 

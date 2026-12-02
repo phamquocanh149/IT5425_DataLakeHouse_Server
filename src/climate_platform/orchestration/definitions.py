@@ -32,6 +32,7 @@ from climate_platform.orchestration.serving import (
     serving_assets,
     source_serving_asset_keys,
 )
+from climate_platform.orchestration.warehouse import WAREHOUSE_KEY, warehouse_assets
 from climate_platform.repositories.catalog_repository import metadata_manager
 from climate_platform.s3.layers import LayerStore
 
@@ -49,6 +50,7 @@ def layer_stores(_context):
         "bronze": LayerStore(settings.S3_BUCKET_BRONZE),
         "silver": LayerStore(settings.S3_BUCKET_SILVER),
         "gold": LayerStore(settings.S3_BUCKET_GOLD),
+        "warehouse": LayerStore(settings.S3_BUCKET_WAREHOUSE),
     }
 
 
@@ -185,15 +187,52 @@ serving_schedule = ScheduleDefinition(
     ),
 )
 
+# Warehouse builds are one downstream asset; the in-process executor plus the build's own
+# non-blocking lock keep concurrent schedule runs from interleaving their output files.
+warehouse_all_job = define_asset_job(
+    "warehouse_publish_all",
+    selection=[WAREHOUSE_KEY],
+    executor_def=in_process_executor,
+    description=(
+        "Merge the four Gold products into the weekly warehouse and publish the snapshot once "
+        "every source is ready."
+    ),
+)
+warehouse_backfill_job = define_asset_job(
+    "warehouse_backfill_all",
+    selection=AssetSelection.assets(
+        *[f"{source}_{layer}" for source in SOURCES for layer in LAYERS],
+        *serving_asset_keys,
+        WAREHOUSE_KEY,
+    ),
+    executor_def=in_process_executor,
+    description=(
+        "Full medallion + serving + warehouse rebuild for manual backfill; pass config.force to "
+        "bypass the warehouse fingerprint."
+    ),
+)
+warehouse_schedule = ScheduleDefinition(
+    job=warehouse_all_job,
+    # Run after the medallion (``*/5``) and serving (``2-57/5``) schedules so the cache is fresh.
+    cron_schedule="4-59/5 * * * *",
+    default_status=DefaultScheduleStatus.RUNNING,
+    description=(
+        "Build and publish the weekly warehouse every five minutes; skips while any Gold source "
+        "is missing or unchanged."
+    ),
+)
+
 defs = Definitions(
-    assets=[*source_assets, *medallion_assets, *serving_assets],
+    assets=[*source_assets, *medallion_assets, *serving_assets, *warehouse_assets],
     jobs=[
         publish_all_job,
         *source_jobs,
         serving_all_job,
         *serving_source_jobs,
         serving_backfill_job,
+        warehouse_all_job,
+        warehouse_backfill_job,
     ],
-    schedules=[publish_schedule, serving_schedule],
+    schedules=[publish_schedule, serving_schedule, warehouse_schedule],
     resources={"layer_stores": layer_stores},
 )

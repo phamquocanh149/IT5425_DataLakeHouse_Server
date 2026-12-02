@@ -68,6 +68,8 @@ File này chỉ giữ **rules/convention** để làm việc trong repo. Plan, r
   │   ├── common/                # Cross-cutting: errors, middleware, pipes, interceptors, clock, console
   │   ├── medallion/             # Chuẩn phân tầng Bronze→Silver→Gold: contracts/paths/io/lock/publisher/gate/runner + transport/ (export→bundle→upload→restore)
   │   ├── serving/               # Precompute đọc tối ưu cho dashboard: catalog/grid/feeds/usdm/hourly cells/publish (climate-serving)
+  │   ├── datamart/              # Gold→warehouse tuần: spec/readers/merge/pipeline/cache/publish (climate-warehouse)
+  │   ├── orchestration/         # Dagster code location: medallion + serving + warehouse assets/jobs/schedules
   │   ├── modules/               # Feature modules (controller/service/repository/dto)
   │   │   ├── system/            # /livez /readyz /health + readiness probe
   │   │   ├── auth/              # Authentication + session
@@ -96,6 +98,9 @@ File này chỉ giữ **rules/convention** để làm việc trong repo. Plan, r
   `modules/catalog/`, auth ở `modules/auth/` và phân quyền ở `modules/authorization/`, recovery ở
   `modules/catalog/*maintenance.py`, processor/publish ở `modules/processing/`, Portal API ở
   `modules/portal/`.
+- **Warehouse (Gold→`climate-warehouse`)**: `datamart/` ghép 4 Gold thành bảng tuần; asset Dagster
+  `warehouse_gold` (`orchestration/warehouse.py`) đọc cache publisher qua `datamart/cache.py`,
+  build khi đủ tuần (WAITING/SKIPPED theo fingerprint) rồi upload snapshot qua `datamart/publish.py`.
 - **Tầng dữ liệu ở cấp package** (SQLAlchemy): entity ORM ở `entity/`, repository SQL ở
   `repositories/` (`catalog_repository.py`, `auth_repository.py`, `authorization_repository.py`,
   `control_repository.py`, `access_repository.py`, `warehouse_repository.py`, `releases.py`,

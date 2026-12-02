@@ -1,0 +1,5 @@
+# Gold -> warehouse merge (``climate-platform[datamart]`` / climate-datamart-build).
+# The medallion-worker image already installs requirements-gis.txt, which pins the same
+# pandas/pyarrow; this file documents the minimal standalone install path and keeps pins.
+pandas==3.0.6
+pyarrow==25.0.1

@@ -99,7 +99,8 @@ or path characters cannot escape a partition), revision and full content SHA-256
 climate-bronze/source=usdm/year=2021/date=2021-06-22/dataset=<id-hash>/revision=1/sha256=<hash>/raw.zip
 climate-silver/source=usdm/week_date=2021-06-22/build=<hash>/<sha256>.parquet
 climate-gold/source=usdm/week_date=2021-06-22/build=<hash>/<sha256>.csv
-climate-warehouse/{exports,snapshots,dbt-artifacts}/         (reserved)
+climate-warehouse/snapshots/gold_merged/build=<utc>/gold_merged.{csv,parquet,manifest.json}
+climate-warehouse/snapshots/gold_merged/current.json                  (pointer)
 ```
 
 ## Backup and restore

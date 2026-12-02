@@ -80,3 +80,16 @@ def default_output_dir() -> Path:
     from climate_platform.config import settings
 
     return Path(settings.warehouse_path)
+
+
+def build_output_dir() -> Path:
+    """Where a warehouse build writes its local working copy.
+
+    ``WAREHOUSE_OUTPUT_DIR`` wins so the containerized Dagster worker can build on the
+    persistent ``medallion-cache`` volume (``/worker-cache/warehouse``) instead of the
+    ephemeral ``BASE_DIR/warehouse`` path; the CLI keeps ``settings.warehouse_path``.
+    """
+    value = os.environ.get("WAREHOUSE_OUTPUT_DIR")
+    if value:
+        return Path(value)
+    return default_output_dir()

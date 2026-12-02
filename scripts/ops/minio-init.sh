@@ -51,8 +51,8 @@ cat > /tmp/medallion-policy.json <<EOF
  {"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::$S3_BUCKET_BRONZE"]},
  {"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::$S3_BUCKET_BRONZE/source=*/*"]},
  {"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::$S3_BUCKET_BRONZE/source=usdm/*"]},
- {"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::$S3_BUCKET_SILVER","arn:aws:s3:::$S3_BUCKET_GOLD","arn:aws:s3:::$S3_BUCKET_SERVING"]},
- {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":["arn:aws:s3:::$S3_BUCKET_SILVER/*","arn:aws:s3:::$S3_BUCKET_GOLD/*","arn:aws:s3:::$S3_BUCKET_SERVING/*"]}
+ {"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::$S3_BUCKET_SILVER","arn:aws:s3:::$S3_BUCKET_GOLD","arn:aws:s3:::$S3_BUCKET_WAREHOUSE","arn:aws:s3:::$S3_BUCKET_SERVING"]},
+ {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":["arn:aws:s3:::$S3_BUCKET_SILVER/*","arn:aws:s3:::$S3_BUCKET_GOLD/*","arn:aws:s3:::$S3_BUCKET_WAREHOUSE/*","arn:aws:s3:::$S3_BUCKET_SERVING/*"]}
 ]}
 EOF
 # Reconcile users and policies so a credential or bucket-name change takes effect.

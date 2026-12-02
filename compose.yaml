@@ -8,12 +8,14 @@ x-medallion-environment: &medallion-environment
   S3_BUCKET_BRONZE: ${S3_BUCKET_BRONZE:-climate-bronze}
   S3_BUCKET_SILVER: ${S3_BUCKET_SILVER:-climate-silver}
   S3_BUCKET_GOLD: ${S3_BUCKET_GOLD:-climate-gold}
+  S3_BUCKET_WAREHOUSE: ${S3_BUCKET_WAREHOUSE:-climate-warehouse}
   S3_BUCKET_SERVING: ${S3_BUCKET_SERVING:-climate-serving}
   S3_ACCESS_KEY: ${MEDALLION_S3_ACCESS_KEY:-climate-worker}
   S3_SECRET_KEY: ${MEDALLION_S3_SECRET_KEY:-${MINIO_ROOT_PASSWORD}}
   MEDALLION_S3_ACCESS_KEY: ${MEDALLION_S3_ACCESS_KEY:-climate-worker}
   MEDALLION_S3_SECRET_KEY: ${MEDALLION_S3_SECRET_KEY:?Set MEDALLION_S3_SECRET_KEY}
   MEDALLION_PUBLISH_CACHE_ROOT: /worker-cache
+  WAREHOUSE_OUTPUT_DIR: /worker-cache/warehouse
   USDM_GIS_PYTHON: /usr/local/bin/python
   DAGSTER_HOME: /dagster-home
   HOME: /dagster-home

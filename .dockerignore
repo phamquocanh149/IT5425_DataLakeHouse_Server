@@ -6,6 +6,7 @@
 !requirements-gis.txt
 !requirements-nldas.txt
 !requirements-dagster.txt
+!requirements-datamart.txt
 !src/
 !src/**/*.py
 !src/**/*.json

@@ -35,6 +35,8 @@ gis = [
     "numpy==2.5.3",
     "pyproj==3.8.0",
 ]
+# Gold -> warehouse merge (datamart): pandas/pyarrow only, no GIS stack.
+datamart = ["pandas==3.0.6", "pyarrow==25.0.1"]
 dev = ["pytest==8.4.2", "ruff==0.14.5"]
 
 [project.scripts]
@@ -44,6 +46,8 @@ climate-platform = "climate_platform.cli:serve"
 climate-usdm-worker = "climate_platform.cli:usdm_worker"
 # Poll Bronze and auto-publish Silver/Gold layers for every dataset to MinIO.
 climate-medallion-publish = "climate_platform.cli:medallion_publish"
+# Merge the four Gold products into the weekly warehouse (CSV/Parquet + manifest).
+climate-datamart-build = "climate_platform.cli:datamart_build"
 # Offline USDM replay into Bronze/Silver/Gold.
 climate-usdm-replay = "climate_platform.cli:usdm_replay"
 
