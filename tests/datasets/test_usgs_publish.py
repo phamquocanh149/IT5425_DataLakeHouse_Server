@@ -295,3 +295,52 @@ def test_bundle_roundtrip_waits_for_verified_parts(tmp_path, monkeypatch):
     assert config_values["regions"] == ("01",)
     root = tmp_path / "bundles" / manifest.sha256 / "bronze"
     assert all((root / name).read_bytes() == b"hello!" for name in names)
+
+
+def test_publisher_skips_when_lock_is_held(tmp_path):
+    """A busy publish lock is a skipped cycle, not a failed asset."""
+    from climate_platform.medallion.lock import exclusive_run
+
+    publisher = publish.UsgsPublisher()
+    publisher.lock_timeout = 0.1
+    record = Record(s3_object_key="cp", dataset_key="checkpoint.sqlite")
+
+    with exclusive_run(tmp_path / "publish.lock"):
+        artifacts, result = publisher.run([record], bronze_store=FakeStore({}), cache_root=tmp_path)
+
+    assert artifacts == []
+    assert result.failures == {}
+    assert "skipped" in result.reason
+
+
+@pytest.mark.gis
+def test_grid_huc_mapping_reuses_content_cache(tmp_path, monkeypatch):
+    pytest.importorskip("geopandas")
+    import pandas as pd
+
+    from climate_platform.datasets.usgs import silver as silver_mod
+
+    grid = pd.DataFrame({"grid_id": ["a", "b"], "Lon": [1.0, 2.0], "Lat": [3.0, 4.0]})
+    grid_path = tmp_path / "grid.csv"
+    grid_path.write_text("grid_id,lon,lat\na,1,3\nb,2,4\n", encoding="utf-8")
+    wbd_path = tmp_path / "wbd.gpkg"
+    wbd_path.write_bytes(b"wbd")
+    calls = {"read_huc": 0}
+
+    def fake_read_huc(path, layer, field):
+        calls["read_huc"] += 1
+        return object(), "EPSG:4326"
+
+    def fake_map_grid(frame, _wbd):
+        return frame.assign(huc8=["01010101"] * len(frame))
+
+    monkeypatch.setattr(silver_mod, "read_huc", fake_read_huc)
+    monkeypatch.setattr(silver_mod, "map_grid", fake_map_grid)
+    cache = tmp_path / ".gis-cache"
+
+    first, crs_first = silver_mod._grid_huc_mapping(grid, grid_path, wbd_path, cache)
+    second, crs_second = silver_mod._grid_huc_mapping(grid, grid_path, wbd_path, cache)
+
+    assert calls["read_huc"] == 1
+    assert list(first.huc8) == list(second.huc8) == ["01010101", "01010101"]
+    assert crs_first == crs_second == "EPSG:4326"

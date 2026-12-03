@@ -7,6 +7,7 @@ daily discharge into Silver Parquet partitions, with the run report. No Gold log
 from __future__ import annotations
 
 import json
+import shutil
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
@@ -17,10 +18,63 @@ import pyarrow.parquet as pq
 
 from climate_platform.datasets.usgs.daily import clean_day, metadata, validate_daily
 from climate_platform.datasets.usgs.grid_huc import map_grid, read_grid, read_huc
-from climate_platform.datasets.usgs.manifest import inputs, save, stage
+from climate_platform.datasets.usgs.manifest import inputs, read, save, stage
 from climate_platform.datasets.usgs.paths import default_silver_root, job_path
 from climate_platform.datasets.usgs.store import Store
-from climate_platform.medallion.io import write_json_atomic
+from climate_platform.medallion.io import file_hash, write_json_atomic
+
+_GRID_CACHE_VERSION = "v1"
+_GRID_HUC_CODE = Path(__file__).with_name("grid_huc.py")
+
+
+def _grid_cache_key(grid_path, wbd_path):
+    """Content-addressed key: mapping version + mapping code + grid + WBD checksums."""
+    parts = [
+        _GRID_CACHE_VERSION,
+        file_hash(_GRID_HUC_CODE)[:16],
+        file_hash(grid_path)[:16],
+        file_hash(wbd_path)[:16],
+    ]
+    return "-".join(parts)
+
+
+def _grid_huc_mapping(grid, grid_path, wbd_path, gis_cache):
+    """Resolve the grid->HUC8 mapping, reusing a content-addressed cache across bundles.
+
+    The spatial join over the WBD polygons is the expensive GIS step and depends only on the
+    grid CSV and the WBD file, which are static across Client uploads. Cache the result
+    keyed by their checksums (plus the mapping code) so a new bundle can skip it.
+    """
+    cache = Path(gis_cache)
+    key = _grid_cache_key(grid_path, wbd_path)
+    target = cache / key
+    parquet = target / "grid_huc.parquet"
+    meta = target / "meta.json"
+    if parquet.is_file() and meta.is_file():
+        try:
+            info = json.loads(meta.read_text(encoding="utf-8"))
+            cached = read(parquet)
+            if len(cached) == len(grid) and info.get("grid_rows") == len(grid):
+                return cached, info.get("wbd_crs")
+        except Exception:
+            pass  # corrupt/incomplete cache: fall through to recompute
+    wbd, crs = read_huc(wbd_path, "WBDHU8", "huc8")
+    mapped = map_grid(grid, wbd)
+    try:
+        staging = cache / f".{key}.tmp"
+        if staging.exists():
+            shutil.rmtree(staging)
+        staging.mkdir(parents=True)
+        save(mapped, staging / "grid_huc.parquet")
+        (staging / "meta.json").write_text(
+            json.dumps({"wbd_crs": crs, "grid_rows": len(grid)}), encoding="utf-8"
+        )
+        if target.exists():
+            shutil.rmtree(target)
+        staging.replace(target)
+    except OSError:
+        pass  # never fail the scientific build because a cache write failed
+    return mapped, crs
 
 
 def station_alignment(stations, grid):
@@ -36,15 +90,15 @@ def station_alignment(stations, grid):
     return pd.DataFrame(rows, columns=["site_id", "grid_id", "distance_degrees_l1", "tie"])
 
 
-def silver(cfg, grid_path, wbd_path, silver_root=None):
+def silver(cfg, grid_path, wbd_path, silver_root=None, gis_cache=None):
     root = Path(cfg.output)
     silver_root = Path(silver_root) if silver_root else default_silver_root()
     for source in (grid_path, wbd_path):
         if not source.is_file():
             raise FileNotFoundError(f"Required input missing: {source}")
     grid = read_grid(grid_path, "grid_id", "lon", "lat")
-    wbd, crs = read_huc(wbd_path, "WBDHU8", "huc8")
-    mapped = map_grid(grid, wbd)
+    gis_cache = Path(gis_cache) if gis_cache else silver_root / ".gis-cache"
+    mapped, crs = _grid_huc_mapping(grid, grid_path, wbd_path, gis_cache)
     catalog = json.loads((root / "catalog.json").read_text())
     sites = sorted({r["site_id"] for r in catalog if r["decision"] == "included"})
     meta, issues = metadata(catalog, sites)

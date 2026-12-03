@@ -11,7 +11,7 @@ from pathlib import Path
 
 from climate_platform.common.hashing import file_hash
 from climate_platform.datasets.usgs import bundle
-from climate_platform.medallion.runner import medallion_lock
+from climate_platform.medallion.runner import MedallionLockError, medallion_lock
 from climate_platform.modules.processing import auto_publish
 from climate_platform.modules.processing.auto_publish import (
     PublishResult,
@@ -113,6 +113,10 @@ class UsgsPublisher:
         self.key_prefix = key_prefix
         self.start = start or os.environ.get("USGS_START", "2020-01-01")
         self.end = end or os.environ.get("USGS_END", "2022-12-31")
+        # Wait this long for an in-flight USGS build, then SKIP the cycle instead of
+        # failing the Dagster asset. A full GIS build runs far longer than the scheduled
+        # interval, so a fail-fast non-blocking lock only produces false failures.
+        self.lock_timeout = float(os.environ.get("USGS_PUBLISH_LOCK_TIMEOUT_SECONDS", "30"))
 
     @staticmethod
     def _workspace_regions(bronze):
@@ -147,7 +151,11 @@ class UsgsPublisher:
         result = PublishResult(source=self.source, bronze_records=len(records))
         root.mkdir(parents=True, exist_ok=True)
         # Share one lock with the non-bundle fallback so two publishers cannot race.
-        with medallion_lock(root.parent / "publish.lock", "USGS bundle already running"):
+        with medallion_lock(
+            root.parent / "publish.lock",
+            "USGS bundle already running",
+            timeout=self.lock_timeout,
+        ):
             inventory = root / "manifest.json"
             store.download(
                 receipt.s3_object_key,
@@ -221,6 +229,7 @@ class UsgsPublisher:
                 cfg,
                 bronze / "grid_huc_inputs/grid.csv",
                 bronze / "grid_huc_inputs/wbd/WBDHU8.gpkg",
+                gis_cache=root.parent / ".gis-cache",
                 log=log,
             )
             result.ready, result.reason = report.ready, report.reason
@@ -281,11 +290,24 @@ class UsgsPublisher:
                     Path(cache_root) / "bundles",
                     log,
                 )
+            except MedallionLockError as exc:
+                # Another USGS build is still running: skip this cycle, do not fail the
+                # asset. The in-flight build will publish; the next tick catches up.
+                result.reason = f"USGS bundle already running; skipped this cycle ({exc})"
+                return [], result
             except Exception as exc:
                 result.failures["bundle"] = f"{type(exc).__name__}: {exc}"
                 return [], result
-        with medallion_lock(Path(cache_root) / "publish.lock", "USGS publisher already running"):
-            return self._run_legacy(eligible, bronze_store, Path(cache_root), log)
+        try:
+            with medallion_lock(
+                Path(cache_root) / "publish.lock",
+                "USGS publisher already running",
+                timeout=self.lock_timeout,
+            ):
+                return self._run_legacy(eligible, bronze_store, Path(cache_root), log)
+        except MedallionLockError as exc:
+            result.reason = f"USGS publisher already running; skipped this cycle ({exc})"
+            return [], result
 
     def _run_legacy(self, eligible, bronze_store, cache_root, log):
         result = PublishResult(source=self.source)

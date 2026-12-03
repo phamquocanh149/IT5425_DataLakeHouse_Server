@@ -39,6 +39,11 @@ from climate_platform.s3.layers import LayerStore
 SOURCES = ("nldas", "noaa", "usdm", "usgs")
 LAYERS = ("silver", "gold")
 
+# Runs that execute medallion assets share a concurrency tag so the QueuedRunCoordinator
+# (deploy/dagster/dagster.yaml) lets exactly one of them run at once and QUEUES the rest,
+# instead of launching overlapping runs that fight over the non-blocking publisher lock.
+MEDALLION_CONCURRENCY = {"dagster/concurrency_key": "medallion"}
+
 
 class PublishConfig(Config):
     cache_root: str = ""
@@ -127,12 +132,14 @@ publish_all_job = define_asset_job(
     "medallion_publish_all",
     selection=[f"{source}_{layer}" for source in SOURCES for layer in LAYERS],
     description="Sync Bronze and publish Silver/Gold for every dataset.",
+    tags=MEDALLION_CONCURRENCY,
 )
 source_jobs = [
     define_asset_job(
         f"medallion_publish_{source}",
         selection=[f"{source}_silver", f"{source}_gold"],
         description=f"Sync Bronze and publish Silver/Gold for {source}.",
+        tags=MEDALLION_CONCURRENCY,
     )
     for source in SOURCES
 ]
@@ -170,6 +177,7 @@ serving_backfill_job = define_asset_job(
         *serving_asset_keys,
     ),
     executor_def=in_process_executor,
+    tags=MEDALLION_CONCURRENCY,
     description=(
         "Full medallion + serving rebuild for manual backfill; pass config.force to bypass the "
         "serving fingerprint."
@@ -206,6 +214,7 @@ warehouse_backfill_job = define_asset_job(
         WAREHOUSE_KEY,
     ),
     executor_def=in_process_executor,
+    tags=MEDALLION_CONCURRENCY,
     description=(
         "Full medallion + serving + warehouse rebuild for manual backfill; pass config.force to "
         "bypass the warehouse fingerprint."

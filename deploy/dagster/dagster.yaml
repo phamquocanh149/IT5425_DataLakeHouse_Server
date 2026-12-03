@@ -8,6 +8,14 @@ run_coordinator:
   class: QueuedRunCoordinator
   config:
     max_concurrent_runs: 2
+    # Medallion runs share this tag (see orchestration/definitions.py). Limit them to one at
+    # a time so a new schedule tick QUEUES behind a long USGS build instead of launching an
+    # overlapping run that fails on the non-blocking publisher lock. Serving/warehouse runs
+    # have no tag, so they still use the remaining global slot.
+    tag_concurrency_limits:
+      - key: "dagster/concurrency_key"
+        value: "medallion"
+        limit: 1
 run_monitoring:
   enabled: true
   start_timeout_seconds: 120

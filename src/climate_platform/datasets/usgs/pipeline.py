@@ -95,7 +95,7 @@ def plan(cfg, grid, wbd, overwrite=False) -> RunReport:
     )
 
 
-def execute(cfg, grid, wbd, report: RunReport, log=print) -> RunReport:
+def execute(cfg, grid, wbd, report: RunReport, log=print, gis_cache=None) -> RunReport:
     """Build planned stages under the shared runner lock; stop at the first failure."""
     lock_path = Path(cfg.output) / ".pipeline.lock"
     silver_root, gold_root = _roots(cfg)
@@ -106,7 +106,7 @@ def execute(cfg, grid, wbd, report: RunReport, log=print) -> RunReport:
     }
 
     def run_silver():
-        state["silver"] = silver(cfg, Path(grid), Path(wbd), silver_root)
+        state["silver"] = silver(cfg, Path(grid), Path(wbd), silver_root, gis_cache=gis_cache)
         return state["silver"]
 
     def run_weekly():
@@ -135,11 +135,11 @@ def execute(cfg, grid, wbd, report: RunReport, log=print) -> RunReport:
     return report
 
 
-def run(cfg, grid, wbd, overwrite=False, dry_run=False, log=print) -> RunReport:
+def run(cfg, grid, wbd, overwrite=False, dry_run=False, gis_cache=None, log=print) -> RunReport:
     report = plan(cfg, grid, wbd, overwrite)
     report.dry_run = bool(dry_run)
     if report.ready and not dry_run:
-        execute(cfg, grid, wbd, report, log)
+        execute(cfg, grid, wbd, report, log, gis_cache=gis_cache)
     return report
 
 

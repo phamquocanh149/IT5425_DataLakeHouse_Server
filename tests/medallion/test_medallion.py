@@ -1,6 +1,7 @@
 """Tests for the medallion framework layer (contracts, io, lock, paths, publisher, runner)."""
 
 import json
+import time
 
 import pytest
 
@@ -81,6 +82,26 @@ def test_exclusive_run_reports_contention_and_releases(tmp_path):
             raise RuntimeError()
     with exclusive_run(lock):
         pass
+
+
+def test_exclusive_run_timeout_retries_then_raises(tmp_path):
+    lock = tmp_path / "run.lock"
+    with exclusive_run(lock):
+        started = time.monotonic()
+        with pytest.raises(OSError):
+            with exclusive_run(lock, timeout=0.3):
+                pass
+        assert time.monotonic() - started >= 0.2
+
+
+def test_medallion_lock_timeout_raises_specific_error(tmp_path):
+    from climate_platform.medallion.runner import MedallionLockError, medallion_lock
+
+    lock = tmp_path / "run.lock"
+    with exclusive_run(lock):
+        with pytest.raises(MedallionLockError, match="busy"):
+            with medallion_lock(lock, "busy", timeout=0.1):
+                pass
 
 
 def test_paths_precedence(tmp_path, monkeypatch):

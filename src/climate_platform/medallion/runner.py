@@ -13,17 +13,30 @@ from typing import Callable, Mapping, Sequence
 
 from climate_platform.medallion.lock import exclusive_run
 
-__all__ = ["MedallionRunner", "medallion_lock"]
+__all__ = ["MedallionLockError", "MedallionRunner", "medallion_lock"]
+
+
+class MedallionLockError(RuntimeError):
+    """The medallion lock stayed held for the whole allowed wait.
+
+    Subclasses ``RuntimeError`` so existing callers that expected a plain ``RuntimeError``
+    on contention keep working, while publishers that prefer to treat a busy lock as a
+    skipped cycle can catch this specific type.
+    """
 
 
 @contextmanager
-def medallion_lock(lock_path, message: str):
-    """Exclusive lock that reports contention as a friendly ``RuntimeError``."""
-    manager = exclusive_run(lock_path)
+def medallion_lock(lock_path, message: str, *, timeout=None):
+    """Exclusive lock that reports contention as a friendly ``MedallionLockError``.
+
+    ``timeout`` is ``None`` to fail immediately when the lock is held, or a number of
+    seconds to keep retrying before giving up.
+    """
+    manager = exclusive_run(lock_path, timeout=timeout)
     try:
         manager.__enter__()
     except OSError as exc:  # held by another process (BlockingIOError on POSIX)
-        raise RuntimeError(message) from exc
+        raise MedallionLockError(message) from exc
     try:
         yield
     finally:
