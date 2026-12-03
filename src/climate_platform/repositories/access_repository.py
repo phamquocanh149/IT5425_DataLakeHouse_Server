@@ -68,11 +68,19 @@ def charge(key_id, *, size=0, request=False, client_id=None):
             )
             requests = row["requests"] if row and row["minute"] == minute else 0
             used = row["bytes"] if row and row["day"] == day else 0
-            if request and requests >= settings.RATE_LIMIT_PER_MINUTE:
+            # 0 disables the limit (unlimited); accounting below still records usage.
+            if (
+                settings.RATE_LIMIT_PER_MINUTE
+                and request
+                and requests >= settings.RATE_LIMIT_PER_MINUTE
+            ):
                 raise HTTPException(
                     429, "Request rate exceeded", headers={"Retry-After": str(60 - now % 60)}
                 )
-            if used + size > settings.DAILY_UPLOAD_QUOTA_BYTES:
+            if (
+                settings.DAILY_UPLOAD_QUOTA_BYTES
+                and used + size > settings.DAILY_UPLOAD_QUOTA_BYTES
+            ):
                 raise HTTPException(
                     429,
                     "Daily upload quota exceeded",

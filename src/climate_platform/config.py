@@ -123,8 +123,9 @@ class Settings(BaseSettings):
     API_KEYS: list[APIKeyRecord] = Field(default_factory=list)
     ENABLE_STATIC_KEYS: bool = True  # migration compatibility; disable for Internet deployment
     # Single-collector defaults; raise explicitly for a larger fleet.
-    RATE_LIMIT_PER_MINUTE: int = Field(6000, gt=0)
-    DAILY_UPLOAD_QUOTA_BYTES: int = Field(20 * 1024 * 1024 * 1024, gt=0)
+    # Set to 0 to disable the limit entirely (unlimited).
+    RATE_LIMIT_PER_MINUTE: int = Field(6000, ge=0)
+    DAILY_UPLOAD_QUOTA_BYTES: int = Field(20 * 1024 * 1024 * 1024, ge=0)
     REQUIRE_SSE_KMS: bool = False
     REQUIRE_OBJECT_LOCK: bool = False
 

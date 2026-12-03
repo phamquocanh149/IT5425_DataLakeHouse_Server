@@ -164,8 +164,11 @@ class Store:
 
         The counter increments with one ``INSERT ... ON CONFLICT DO UPDATE ... RETURNING``
         statement (SQLite serializes it), so every request no longer opens a write
-        transaction that holds the store lock across a read.
+        transaction that holds the store lock across a read. ``maximum <= 0`` disables the
+        limit (unlimited) and skips the counter entirely.
         """
+        if maximum <= 0:
+            return
         minute = int(time.time()) // 60
         with self.db() as db:
             row = (
@@ -207,7 +210,7 @@ class Store:
                 .select_from(Lease)
                 .where(Lease.user_id == uid, Lease.category == category)
             ).scalar_one()
-            if count >= limit:
+            if limit > 0 and count >= limit:
                 raise PortalError(429, "RATE_LIMITED")
             db.execute(
                 insert(Lease).values(

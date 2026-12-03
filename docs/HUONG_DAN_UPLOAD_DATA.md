@@ -129,10 +129,13 @@ nldas_noah0125_h.aYYYYMMDD.HHMM.<...>.nc
   → **Ready**. Có thể chọn cả folder nhiều giờ/nhiều ngày.
 - File không đúng mẫu `nldas_...` hoặc không phải `.nc` → **Pick source** (đừng đoán bừa).
 
-### 4.4 USGS — folder đúng là **một file .zip workspace**
+### 4.4 USGS — chọn **thư mục gốc workspace** (không chọn lẻ file, không nén zip)
 
-UI upload lẻ từng file **không giữ được cấu trúc thư mục**, nên với USGS hãy chọn **một file zip**
-chứa trọn workspace (đường dẫn bên trong zip phải giữ nguyên):
+USGS không upload file rời: Server cần nguyên workspace để giữ `checkpoint.sqlite`,
+`catalog.json`, `raw/`, `normalized/` và `grid_huc_inputs/` khớp nhau. UI hiện đóng gói workspace
+thành bundle (part 16 MiB + manifest) và gửi manifest sau cùng.
+
+Cấu trúc thư mục gốc phải có đồng thời:
 
 ```
 checkpoint.sqlite
@@ -143,10 +146,17 @@ raw/...
 normalized/region=.../year=.../*.parquet
 ```
 
-- Đặt tên zip dạng `usgs-<id>.zip` để UI tự nhận USGS; nếu tên khác thì chọn `source=usgs` tay và
-  đặt `source_date`.
-- Upload lẻ `checkpoint.sqlite`/`catalog.json`/`*.parquet` (không zip) sẽ **flatten** mất đường
-  dẫn → publisher báo *"no USGS crawl workspace in Bronze"* và **không build**.
+- Bấm **Choose folder** và chọn đúng thư mục gốc chứa `checkpoint.sqlite` + `catalog.json`. Không
+  chọn riêng `raw/`, `normalized/`, `grid_huc_inputs/` hay từng file: UI sẽ báo đây là một phần
+  workspace và không cho upload.
+- Không nén cả workspace thành một file `.zip` để upload qua UI: file zip lớn hơn 20 MiB sẽ bị
+  chặn bởi giới hạn mỗi request. Giới hạn 20 MiB áp dụng cho **từng request**, còn bundle USGS
+  được chia thành part 16 MiB.
+- Workspace lớn (hàng chục nghìn file, trên 1 GiB) nên dùng CLI bundle để có resume và không phụ
+  thuộc trình duyệt: xem `docs/USGS_BRONZE_UPLOAD.md`. UI vẫn dùng được nhưng lần đầu phải băm
+  toàn bộ workspace nên sẽ mất thời gian; tiến trình được hiển thị trên card USGS.
+- Upload lẻ `checkpoint.sqlite`/`catalog.json`/`*.parquet` (không qua bundle) sẽ **flatten** mất
+  đường dẫn → publisher báo *"no USGS crawl workspace in Bronze"* và **không build**.
 
 ---
 
