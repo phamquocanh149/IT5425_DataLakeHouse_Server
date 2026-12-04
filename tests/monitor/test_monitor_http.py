@@ -282,6 +282,7 @@ def test_outlier_fallback_end_to_end_on_single_api_and_live_isolation(tmp_path, 
     alert_list = http.get("/api/alerts").json()
     snod_alert = next(a for a in alert_list if a["type"] == "OUTLIER" and a["featureId"] == "snod")
     assert snod_alert["severity"] == "warning"
+    assert snod_alert["region"] == "NW"
     assert snod_alert["where"]["region"] == "NW"
     assert any(a["type"] == "OUTLIER" and a["featureId"] == "soilm" for a in alert_list)
 

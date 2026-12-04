@@ -335,14 +335,15 @@ def _scan_feed(base, feed, alerts, *, catalog_data=None) -> int:
             rule = flag["type"]
             if rule == "DUPLICATE_BATCH":
                 continue
+            region = flag.get("region") or (flag.get("where") or {}).get("region")
             alerts.upsert_grouped(
                 rule_id=rule,
                 feed_id=feed_id,
                 severity=severity_default.get(rule, "warning"),
-                message=_message(rule, feed_id, flag.get("featureId"), flag.get("region")),
+                message=_message(rule, feed_id, flag.get("featureId"), region),
                 slot=slot,
                 feature_id=flag.get("featureId"),
-                region=flag.get("region"),
+                region=region,
                 detail=flag.get("detail"),
                 dataset_id=feed.get("datasetId"),
                 batch_id=batch_id,
