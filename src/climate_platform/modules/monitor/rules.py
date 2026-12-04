@@ -27,6 +27,7 @@ LOW_COMPLETENESS = 0.9
 REGION_OUTAGE = 0.5
 NULL_SPIKE_DELTA = 0.10
 OUTLIER_Z = 4.0
+ISOLATED_OUTLIER_MIN_CELLS = 1
 UNIT_SHIFT_RATIOS = (16.0, 24.0, 1000.0)
 UNIT_SHIFT_TOLERANCE = 0.15
 FLATLINE_LENGTH = 4
@@ -88,6 +89,11 @@ def _hot_cells(feature_row) -> list[dict]:
     return value if isinstance(value, list) else []
 
 
+def parse_hot_cells(feature_row) -> list[dict]:
+    """Return validated hot-cell dicts from a serving feature row."""
+    return [cell for cell in _hot_cells(feature_row) if isinstance(cell, dict)]
+
+
 def _where_from_hot_cells(cells):
     """Locate an outlier cluster for the dashboard's ``where`` object."""
     cells = [cell for cell in cells if isinstance(cell, dict)]
@@ -110,9 +116,72 @@ def _where_from_hot_cells(cells):
     }
 
 
-def slot_flags(feed_id, slot_row, feature_rows) -> list[dict]:
+def outlier_details(
+    feature_row,
+    *,
+    threshold: float = OUTLIER_Z,
+    min_hot_cells: int = ISOLATED_OUTLIER_MIN_CELLS,
+) -> dict | None:
+    """Evaluate one serving feature row for batch-mean or isolated-cluster outliers.
+
+    Triggers when ``|z| > threshold`` (coherent batch shift) or when precomputed per-cell
+    ``hot_cells`` (built at ``HOT_CELL_Z = 4.0``) meet ``min_hot_cells`` while ``threshold``
+    is at or below ``OUTLIER_Z``.
+    """
+    z = _number(feature_row.get("z"))
+    cells = parse_hot_cells(feature_row)
+    batch_hit = z is not None and abs(z) > threshold
+    isolated_hit = threshold <= OUTLIER_Z and len(cells) >= max(1, int(min_hot_cells))
+    if not batch_hit and not isolated_hit:
+        return None
+    return {
+        "featureId": feature_row["feature_id"],
+        "z": z,
+        "mean": _number(feature_row.get("mean")),
+        "mu": _number(feature_row.get("mu")),
+        "sd": _number(feature_row.get("sd")),
+        "severity": SEVERITY["OUTLIER"],
+        "hotCells": cells,
+        "where": _where_from_hot_cells(cells),
+    }
+
+
+def _catalog_feeds_from(catalog_data) -> list[dict]:
+    if not catalog_data:
+        return catalog_feeds()
+    flattened: list[dict] = []
+    for dataset in catalog_data.get("datasets", []):
+        if "feeds" in dataset:
+            for feed in dataset["feeds"]:
+                flattened.append({**feed, "datasetId": dataset.get("id")})
+        elif "feedId" in dataset:
+            flattened.append({**dataset, "id": dataset.get("id") or dataset["feedId"]})
+    return flattened or catalog_feeds()
+
+
+def _feed_spec(feed_id: str, catalog_data=None) -> dict | None:
+    if catalog_data is None:
+        return feed_by_id(feed_id)
+    for feed in _catalog_feeds_from(catalog_data):
+        if feed.get("id") == feed_id:
+            return feed
+    return None
+
+
+def _feature_spec(feed_id: str, feature_id: str, feed: dict | None, catalog_data=None):
+    if catalog_data is None:
+        return feature_by_id(feed_id, feature_id)
+    if feed is None:
+        return None
+    for feature in feed.get("features", []):
+        if feature.get("id") == feature_id:
+            return feature
+    return None
+
+
+def slot_flags(feed_id, slot_row, feature_rows, *, catalog_data=None) -> list[dict]:
     """Compute the per-slot flags the dashboard shows on a batch (subset of the 14 rules)."""
-    feed = feed_by_id(feed_id)
+    feed = _feed_spec(feed_id, catalog_data)
     flags: list[dict] = []
     if feed is None:
         return flags
@@ -137,7 +206,7 @@ def slot_flags(feed_id, slot_row, feature_rows) -> list[dict]:
     baseline_null = feed.get("baselineNull", 0.0)
     for feature in feature_rows:
         feature_id = feature["feature_id"]
-        spec = feature_by_id(feed_id, feature_id)
+        spec = _feature_spec(feed_id, feature_id, feed, catalog_data)
         null_rate = _number(feature.get("null_rate"))
         if null_rate is not None and null_rate > baseline_null + NULL_SPIKE_DELTA:
             flags.append({"type": "NULL_SPIKE", "featureId": feature_id})
@@ -148,12 +217,11 @@ def slot_flags(feed_id, slot_row, feature_rows) -> list[dict]:
                 if value is not None and (value < low or value > high):
                     flags.append({"type": "OUT_OF_RANGE", "featureId": feature_id})
                     break
-        z = _number(feature.get("z"))
-        if z is not None and abs(z) > OUTLIER_Z:
+        outlier = outlier_details(feature)
+        if outlier is not None:
             flag = {"type": "OUTLIER", "featureId": feature_id}
-            where = _where_from_hot_cells(_hot_cells(feature))
-            if where is not None:
-                flag["where"] = where
+            if outlier["where"] is not None:
+                flag["where"] = outlier["where"]
             flags.append(flag)
 
     columns = _json(slot_row.get("columns"), [])
@@ -194,21 +262,23 @@ def _message(rule, feed_id, feature_id=None, region=None, detail=None):
     return f"{text}: {detail}" if detail else text
 
 
-def scan(root=None, feeds=None) -> dict:
+def scan(root=None, feeds=None, *, alert_store=None, catalog_data=None) -> dict:
     """Run all detection rules over the built serving feeds; return alert counts."""
-    from climate_platform.modules.monitor import alerts
+    from climate_platform.modules.monitor import alerts as default_alerts
     from climate_platform.serving.paths import serving_root
 
+    alerts = alert_store if alert_store is not None else default_alerts
     base = serving_root(root)
-    feed_ids = feeds or [feed["id"] for feed in catalog_feeds() if feed["id"] in _available(base)]
+    all_feeds = _catalog_feeds_from(catalog_data)
+    feed_ids = feeds or [feed["id"] for feed in all_feeds if feed["id"] in _available(base)]
     created = 0
     by_feed = {}
 
     for feed_id in feed_ids:
-        feed = feed_by_id(feed_id)
+        feed = _feed_spec(feed_id, catalog_data)
         if feed is None:
             continue
-        feed_alerts = _scan_feed(base, feed, alerts)
+        feed_alerts = _scan_feed(base, feed, alerts, catalog_data=catalog_data)
         by_feed[feed_id] = feed_alerts
         created += feed_alerts
 
@@ -227,7 +297,7 @@ def _available(base) -> set[str]:
     return {path.name for path in directory.iterdir() if path.is_dir()}
 
 
-def _scan_feed(base, feed, alerts) -> int:
+def _scan_feed(base, feed, alerts, *, catalog_data=None) -> int:
     feed_id = feed["id"]
     feed_dir = Path(base) / "feeds" / feed_id
     slots = sorted(_read(feed_dir, "slots"), key=lambda row: row.get("slot") or 0)
@@ -261,18 +331,19 @@ def _scan_feed(base, feed, alerts) -> int:
             )
             count += 1
 
-        for flag in slot_flags(feed_id, slot_row, feature_rows):
+        for flag in slot_flags(feed_id, slot_row, feature_rows, catalog_data=catalog_data):
             rule = flag["type"]
             if rule == "DUPLICATE_BATCH":
                 continue
+            region = flag.get("region") or (flag.get("where") or {}).get("region")
             alerts.upsert_grouped(
                 rule_id=rule,
                 feed_id=feed_id,
                 severity=severity_default.get(rule, "warning"),
-                message=_message(rule, feed_id, flag.get("featureId"), flag.get("region")),
+                message=_message(rule, feed_id, flag.get("featureId"), region),
                 slot=slot,
                 feature_id=flag.get("featureId"),
-                region=flag.get("region"),
+                region=region,
                 detail=flag.get("detail"),
                 dataset_id=feed.get("datasetId"),
                 batch_id=batch_id,

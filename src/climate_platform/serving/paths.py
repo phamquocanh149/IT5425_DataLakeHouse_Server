@@ -118,3 +118,19 @@ def usgs_stations_path(day: str, *, root: str | Path | None = None) -> Path:
 
 def outlook_path(region_id: str, *, root: str | Path | None = None) -> Path:
     return serving_root(root) / "outlook" / f"region={region_id}" / "data.parquet"
+
+
+def forecast_drought_dir(*, root: str | Path | None = None) -> Path:
+    return serving_root(root) / "forecast" / "drought"
+
+
+def forecast_drought_cells_path(*, root: str | Path | None = None) -> Path:
+    return forecast_drought_dir(root=root) / "cells.parquet"
+
+
+def forecast_drought_regions_path(*, root: str | Path | None = None) -> Path:
+    return forecast_drought_dir(root=root) / "regions.parquet"
+
+
+def forecast_drought_meta_path(*, root: str | Path | None = None) -> Path:
+    return forecast_drought_dir(root=root) / "meta.json"

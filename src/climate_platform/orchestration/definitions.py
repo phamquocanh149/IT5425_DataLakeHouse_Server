@@ -27,6 +27,12 @@ from climate_platform.modules.processing.auto_publish import (
     default_publishers,
     publish_source,
 )
+from climate_platform.orchestration.ml import (
+    DROUGHT_FORECAST_KEY,
+    DROUGHT_MODEL_KEY,
+    ml_asset_keys,
+    ml_assets,
+)
 from climate_platform.orchestration.serving import (
     serving_asset_keys,
     serving_assets,
@@ -231,8 +237,41 @@ warehouse_schedule = ScheduleDefinition(
     ),
 )
 
+ml_drought_train_job = define_asset_job(
+    "ml_drought_train",
+    selection=[DROUGHT_MODEL_KEY],
+    executor_def=in_process_executor,
+    description=(
+        "Train and evaluate the 4-source drought Random Forest model when warehouse_gold changes."
+    ),
+)
+ml_drought_forecast_job = define_asset_job(
+    "ml_drought_forecast",
+    selection=[DROUGHT_FORECAST_KEY],
+    executor_def=in_process_executor,
+    description="Generate batch t+1 drought forecasts and publish into the versioned serving layer.",
+)
+ml_drought_all_job = define_asset_job(
+    "ml_drought_all",
+    selection=AssetSelection.assets(*ml_asset_keys),
+    executor_def=in_process_executor,
+    description=(
+        "Train the 4-source drought Random Forest model and publish t+1 forecasts to serving."
+    ),
+)
+ml_drought_schedule = ScheduleDefinition(
+    job=ml_drought_all_job,
+    # Offset from medallion/serving/warehouse schedules; skips cheaply when warehouse is unchanged.
+    cron_schedule="9-59/15 * * * *",
+    default_status=DefaultScheduleStatus.RUNNING,
+    description=(
+        "Reconcile drought Random Forest model and t+1 serving forecasts every 15 minutes; skips "
+        "when warehouse_gold is missing, incomplete, or unchanged."
+    ),
+)
+
 defs = Definitions(
-    assets=[*source_assets, *medallion_assets, *serving_assets, *warehouse_assets],
+    assets=[*source_assets, *medallion_assets, *serving_assets, *warehouse_assets, *ml_assets],
     jobs=[
         publish_all_job,
         *source_jobs,
@@ -241,7 +280,10 @@ defs = Definitions(
         serving_backfill_job,
         warehouse_all_job,
         warehouse_backfill_job,
+        ml_drought_train_job,
+        ml_drought_forecast_job,
+        ml_drought_all_job,
     ],
-    schedules=[publish_schedule, serving_schedule, warehouse_schedule],
+    schedules=[publish_schedule, serving_schedule, warehouse_schedule, ml_drought_schedule],
     resources={"layer_stores": layer_stores},
 )

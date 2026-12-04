@@ -282,3 +282,44 @@ Package `datamart/` ghép 4 Gold (NLDAS/NOAA/USDM/USGS) thành bảng tuần
 
 Test: `tests/orchestration/test_warehouse_assets.py` (asset graph, cache→roots, publish key
 order, WAITING/SKIPPED/build+publish).
+
+## Drought Random Forest Forecasting (`ml/`) (2026-12-04)
+
+Package `ml/` huấn luyện và suy luận mô hình **Random Forest Classifier** dự báo hạn hán USDM
+tuần kế tiếp (`t+7 ngày`, 6 lớp `0, D0..D4 -> 0..5`) đồng bộ 100% với notebook
+`random_forest_usdm_improved.ipynb` (**130 đặc trưng** từ NLDAS/USGS/NOAA + mùa vụ + lag/rolling
+4/12 tuần + cờ `_missing`; dùng nhãn USDM khi train và **không cần cột `drought` khi inference**).
+Vị trí code:
+
+- `ml/spec.py` — contract nhãn 6 lớp, thứ tự chuẩn 130 đặc trưng (`FEATURE_COLUMNS`), 11 biến
+  lịch sử (`HISTORY_COLUMNS`, cửa sổ 4 & 12 tuần), tham số mặc định RF, tên artifact.
+- `ml/features.py` — đọc `gold_merged.{parquet,csv}` / `USDMDataAvg_*.csv` (tự bỏ `Unnamed:*`),
+  `validate_four_sources`, hàm dùng chung `build_features(df)` tạo đúng 130 cột `float32` nhân quả
+  theo lịch 7 ngày (không đọc `drought`).
+- `ml/train.py` — tách train/validation **theo thời gian** (`chronological_split`), trọng số lớp
+  căn bậc hai (`compute_class_weights`), pipeline `SimpleImputer(median, add_indicator=True) +
+  RandomForestClassifier`, đánh giá `accuracy`, `macro_f1`, `weighted_f1`, `mae_level`,
+  `within_1_class_accuracy`, `error_ge_2_rate`, baseline `majority_class`/`persistence_usdm`,
+  confusion matrix 6×6 và `feature_importance_by_source`; ghi atomic `model.joblib` (dạng dict
+  tương thích `model_checkpoint.joblib`), `metrics.json`, `model_card.json`.
+- `ml/predict.py` — nạp cả `model.joblib` lẫn `model_checkpoint.joblib`, hàm `predict_frame` &
+  `predict_next_week` chạy inference không cần cột `drought`, chuẩn hóa xác suất đủ 6 lớp
+  (`prob_0..prob_d4`), cảnh báo thiếu lịch sử 12 tuần, gắn vùng/bang từ `serving/grid/reference.parquet`.
+- `ml/publish.py` — upload bất biến lên bucket `climate-warehouse` (`models/drought_rf/version=*/`)
+  rồi mới flip `models/drought_rf/current.json` qua `LayerStore`.
+- `ml/pipeline.py` — reconciler `run_train` / `run_forecast` (lock + fingerprint + WAITING/SKIPPED/
+  BUSY/complete, không phụ thuộc Dagster).
+- `ml/cli.py` + `cli.py::{drought_train,drought_predict}` — entry `climate-drought-train` và
+  `climate-drought-predict`.
+- `serving/forecast.py` + `serving/paths.py` — ghi `forecast/drought/{cells,regions}.parquet`,
+  `meta.json`, `manifest.json` vào versioned serving tree (atomic `current` swap).
+- `orchestration/ml.py` + `orchestration/definitions.py` — asset Dagster `drought_rf_model`,
+  `drought_rf_forecast`, job `ml_drought_train`/`ml_drought_forecast`/`ml_drought_all`, schedule
+  `9-59/15 * * * *`.
+- `modules/monitor/{service,controller}.py` — điền field `fc` trong `GET /api/regions/{id}/outlook`
+  và bổ sung `GET /api/forecast/drought`, `/api/forecast/drought/regions`, `/api/forecast/drought/model`
+  (API chỉ đọc Parquet/JSON, không cài `scikit-learn`).
+- `requirements-ml.txt` / extra `ml` + `Dockerfile.medallion-worker` + `compose.yaml` (`ML_MODEL_DIR`).
+
+Test: `tests/ml/test_features.py`, `tests/ml/test_train_predict.py`,
+`tests/ml/test_orchestration_and_api.py`.
