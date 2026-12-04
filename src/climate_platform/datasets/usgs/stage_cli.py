@@ -1,7 +1,8 @@
-"""USGS medallion stage CLI (silver / weekly / gold / validate-gold / build-gold).
+"""USGS medallion stage CLI (silver / weekly / gold / gold-fill / validate-gold / build-gold).
 
 One job: the manual, per-stage command surface for the USGS medallion, kept separate from
-the automatic runner (``pipeline``) and the crawl CLI (``cli``).
+the automatic runner (``pipeline``) and the crawl CLI (``cli``). ``gold-fill`` rebuilds the
+``gold_filled``/``gold_local_20x20`` derivatives from an existing Gold + Silver run.
 """
 
 from __future__ import annotations
@@ -25,7 +26,8 @@ from climate_platform.medallion.runner import medallion_lock
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=["silver", "weekly", "gold", "validate-gold", "build-gold"]
+        "command",
+        choices=["silver", "weekly", "gold", "gold-fill", "validate-gold", "build-gold"],
     )
     parser.add_argument("--config", default=None)
     parser.add_argument(
@@ -38,6 +40,14 @@ def main(argv):
     parser.add_argument("--weekly-run", type=Path)
     parser.add_argument("--gold-run", type=Path)
     args = parser.parse_args(argv)
+    if args.command == "gold-fill":
+        # Derived artifacts are built from an existing Gold run; no Bronze scope is needed.
+        if not args.gold_run or not args.silver_run:
+            parser.error("--gold-run and --silver-run required for gold-fill")
+        from climate_platform.datasets.usgs.gold_fill import build_derivatives
+
+        print(json.dumps(build_derivatives(args.gold_run, args.silver_run), indent=2))
+        return 0
     values = tomllib.loads(Path(args.config).read_text()) if args.config else {}
     cfg = Config(**values).check()
     if (cfg.start, cfg.end) != (METHOD["baseline_start"], METHOD["baseline_end"]):

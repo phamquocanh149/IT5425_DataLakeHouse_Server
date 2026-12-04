@@ -106,6 +106,28 @@ def _refresh_serving(details, log=print):
     )
 
 
+def _derivative_artifacts(manifest, gold_run, bundle_prefix):
+    """Artifacts for the ``gold_filled`` / ``gold_local_20x20`` siblings of a Gold run."""
+    derivatives = manifest.get("gold_derivatives") or {}
+    if not derivatives:
+        return []
+    medallion = Path(gold_run).parent.parent
+    prefix = f"{bundle_prefix}/medallion"
+    artifacts = []
+    for key in ("gold_filled", "gold_filled_report"):
+        value = derivatives.get(key)
+        if value and Path(value).is_file():
+            relative = Path(value).relative_to(medallion).as_posix()
+            artifacts.append(auto_publish.Artifact("gold", Path(value), f"{prefix}/{relative}"))
+    local_root = derivatives.get("gold_local_20x20")
+    if local_root and Path(local_root).is_dir():
+        for path in sorted(Path(local_root).rglob("*")):
+            if path.is_file():
+                relative = path.relative_to(medallion).as_posix()
+                artifacts.append(auto_publish.Artifact("gold", path, f"{prefix}/{relative}"))
+    return artifacts
+
+
 class UsgsPublisher:
     source = "usgs"
 
@@ -267,6 +289,10 @@ class UsgsPublisher:
                     "manifest.json"
                 ]:
                     artifacts.append(auto_publish.Artifact(layer, run / name, f"{prefix}/{name}"))
+                if stage == "gold":
+                    artifacts += _derivative_artifacts(
+                        pipeline_manifest, run, result.details["bundle_prefix"]
+                    )
             return artifacts, result
 
     def run(self, records, *, bronze_store, cache_root, log=print):

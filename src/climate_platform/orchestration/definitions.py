@@ -145,9 +145,9 @@ source_jobs = [
 ]
 publish_schedule = ScheduleDefinition(
     job=publish_all_job,
-    cron_schedule="*/5 * * * *",
+    cron_schedule="*/30 * * * *",
     default_status=DefaultScheduleStatus.RUNNING,
-    description="Materialize every dataset's medallion every five minutes.",
+    description="Materialize every dataset's medallion every thirty minutes.",
 )
 
 # Serving builds share one non-blocking ``.serving-build.lock``, so the serving steps must run
@@ -185,12 +185,12 @@ serving_backfill_job = define_asset_job(
 )
 serving_schedule = ScheduleDefinition(
     job=serving_all_job,
-    # Offset from the medallion ``*/5`` schedule (minutes 2,7,...) to reduce overlap with the
+    # Offset from the medallion ``*/30`` schedule (minutes 2,32,...) to reduce overlap with the
     # publisher hook that also holds the serving lock.
-    cron_schedule="2-57/5 * * * *",
+    cron_schedule="2-59/30 * * * *",
     default_status=DefaultScheduleStatus.RUNNING,
     description=(
-        "Reconcile versioned serving feeds every five minutes as the backstop for the publisher "
+        "Reconcile versioned serving feeds every thirty minutes as the backstop for the publisher "
         "fast path."
     ),
 )
@@ -222,11 +222,11 @@ warehouse_backfill_job = define_asset_job(
 )
 warehouse_schedule = ScheduleDefinition(
     job=warehouse_all_job,
-    # Run after the medallion (``*/5``) and serving (``2-57/5``) schedules so the cache is fresh.
-    cron_schedule="4-59/5 * * * *",
+    # Run after the medallion (``*/30``) and serving (``2-59/30``) schedules so the cache is fresh.
+    cron_schedule="4-59/30 * * * *",
     default_status=DefaultScheduleStatus.RUNNING,
     description=(
-        "Build and publish the weekly warehouse every five minutes; skips while any Gold source "
+        "Build and publish the weekly warehouse every thirty minutes; skips while any Gold source "
         "is missing or unchanged."
     ),
 )

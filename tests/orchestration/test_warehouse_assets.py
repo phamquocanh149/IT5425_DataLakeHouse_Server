@@ -89,7 +89,7 @@ def test_warehouse_job_and_schedule_are_wired():
     assert selected == {warehouse.WAREHOUSE_KEY}
 
     schedule = next(s for s in repo.schedule_defs if s.name == "warehouse_publish_all_schedule")
-    assert schedule.cron_schedule == "4-59/5 * * * *"
+    assert schedule.cron_schedule == "4-59/30 * * * *"
 
 
 def test_resolve_cache_roots_maps_publisher_layout(tmp_path):
