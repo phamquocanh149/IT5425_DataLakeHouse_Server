@@ -7,7 +7,10 @@ run_coordinator:
   module: dagster.core.run_coordinator
   class: QueuedRunCoordinator
   config:
-    max_concurrent_runs: 2
+    # The worker runs one concurrency slot: a USGS serving rebuild alone peaks near 3 GB, so
+    # two heavy builds overlapping on the 4 GB worker are killed by the OOM killer. The
+    # medallion tag limit still keeps medallion runs serialised once the slot budget is raised.
+    max_concurrent_runs: 1
     # Medallion runs share this tag (see orchestration/definitions.py). Limit them to one at
     # a time so a new schedule tick QUEUES behind a long USGS build instead of launching an
     # overlapping run that fails on the non-blocking publisher lock. Serving/warehouse runs
@@ -21,3 +24,7 @@ run_monitoring:
   start_timeout_seconds: 120
   cancel_timeout_seconds: 120
   poll_interval_seconds: 30
+  # Fail runs that never finish instead of leaving them STARTED forever and pinning the
+  # concurrency slots after a container restart. A full USGS build+publish can take ~45 min,
+  # so keep this comfortably above that while still recovering from genuine hangs.
+  max_runtime_seconds: 5400

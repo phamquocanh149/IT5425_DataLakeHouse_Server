@@ -18,8 +18,10 @@ from __future__ import annotations
 from pathlib import Path
 
 from climate_platform.serving.manifest import write_manifest
-from climate_platform.serving.parquet_io import _require_pandas, read_rows
+from climate_platform.serving.parquet_io import _require_pandas, read_frame_glob, read_rows
 from climate_platform.serving.paths import usgs_stations_path
+
+WEEKLY_COLUMNS = ["site_id", "week_date", "p7", "p14", "p28", "n_days28"]
 
 
 def _latest_weekly_frame(weekly_run: Path):
@@ -30,10 +32,8 @@ def _latest_weekly_frame(weekly_run: Path):
     year_dirs = sorted(path for path in base.glob("year=*") if path.is_dir())
     if not year_dirs:
         return pd.DataFrame()
-    frames = [pd.read_parquet(path) for path in sorted(year_dirs[-1].rglob("*.parquet"))]
-    if not frames:
-        return pd.DataFrame()
-    return pd.concat(frames, ignore_index=True)
+    # Read the latest year as one projected Arrow scan instead of ~10k per-file DataFrames.
+    return read_frame_glob(year_dirs[-1], columns=WEEKLY_COLUMNS)
 
 
 def build_usgs_stations(

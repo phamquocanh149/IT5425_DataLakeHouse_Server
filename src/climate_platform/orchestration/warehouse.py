@@ -4,9 +4,10 @@ The medallion assets publish Silver/Gold into the local publisher cache and MinI
 reuses the datamart (``climate_platform.datamart``) to merge those Gold products into one weekly
 grid table and upload the snapshot to the ``climate-warehouse`` bucket. It is a **reconciler**:
 it waits (returns ``WAITING``) while any source is missing from the cache, skips unchanged
-inputs via a ``(path, size, mtime-ns)`` fingerprint, and only builds/publishes when every source
-covers the same Tuesday weeks. The build is serialised by a non-blocking lock, and the local
-working copy lives on ``WAREHOUSE_OUTPUT_DIR`` (Compose: ``/worker-cache/warehouse``).
+inputs via a ``(path, size, mtime-ns)`` fingerprint, and merges the Tuesday weeks common to every
+source (set ``strict=true`` to instead require each source to cover the full union). The build is
+serialised by a non-blocking lock, and the local working copy lives on ``WAREHOUSE_OUTPUT_DIR``
+(Compose: ``/worker-cache/warehouse``).
 
 Dependencies use non-data ``deps=`` edges like the serving layer, so ``warehouse_publish_all``
 materializes only the warehouse while ``warehouse_backfill_all`` can select medallion + serving
@@ -45,7 +46,7 @@ class WarehouseConfig(Config):
 
     cache_root: str = ""
     output_dir: str = ""
-    strict: bool = True
+    strict: bool = False
     keep_r25: bool = False
     force: bool = False
     publish: bool = True
@@ -92,7 +93,7 @@ def run_warehouse(
     *,
     cache_root,
     output_dir,
-    strict: bool = True,
+    strict: bool = False,
     keep_r25: bool = False,
     force: bool = False,
     store=None,

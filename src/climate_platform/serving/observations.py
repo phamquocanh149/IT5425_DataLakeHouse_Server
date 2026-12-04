@@ -84,18 +84,31 @@ def usdm_observations(history_rows):
     return _long(frame, list(USDM_FEATURES))
 
 
-def usgs_observations(grid_weekly_rows):
-    """Build percFlow7/14/28 observations from ``grid_weekly`` rows (grid_id/week_date/p*)."""
+def usgs_frame_observations(frame):
+    """Build percFlow7/14/28 observations from a ``grid_weekly`` DataFrame.
+
+    Takes the frame directly so callers can read only the five columns the feed needs; the
+    Gold ``grid_weekly`` table is wide (48 columns) and materialising it whole is what made
+    the old row-based read exceed memory.
+    """
     pd = _require_pandas()
-    if not grid_weekly_rows:
+    if frame is None or frame.empty:
         return pd.DataFrame(columns=["slot", "feature_id", "cell_id", "value"])
-    frame = pd.DataFrame(grid_weekly_rows)
     frame = frame.rename(columns={"grid_id": "cell_id"})
     frame["slot"] = _epoch_ms(frame["week_date"])
     value_columns = {
         source: target for source, target in USGS_FEATURES.items() if source in frame.columns
     }
-    return _long(frame, list(value_columns), cell_column="cell_id")
+    frame = frame.rename(columns=value_columns)
+    return _long(frame, list(value_columns.values()), cell_column="cell_id")
+
+
+def usgs_observations(grid_weekly_rows):
+    """Build percFlow7/14/28 observations from ``grid_weekly`` rows (grid_id/week_date/p*)."""
+    pd = _require_pandas()
+    if not grid_weekly_rows:
+        return pd.DataFrame(columns=["slot", "feature_id", "cell_id", "value"])
+    return usgs_frame_observations(pd.DataFrame(grid_weekly_rows))
 
 
 def noaa_tele_observations(climate_daily_rows):
@@ -127,6 +140,6 @@ def read_table(path: str | Path) -> list[dict]:
     return read_rows(path)
 
 
-def read_tree(directory: str | Path) -> list[dict]:
-    """Read every Parquet file under ``directory`` as rows."""
-    return read_rows_glob(directory)
+def read_tree(directory: str | Path, columns=None) -> list[dict]:
+    """Read every Parquet file under ``directory`` as rows (optionally projected)."""
+    return read_rows_glob(directory, columns=columns)

@@ -171,13 +171,16 @@ def _build_noaa(silver_root, gold_root, root, grid):
 def _build_usgs(*, gold_run, silver_run, weekly_run, root, grid, log):
     from climate_platform.serving import observations as obs
     from climate_platform.serving.feeds import build_feed_tables
+    from climate_platform.serving.parquet_io import read_frame_glob
 
     built = {}
     if gold_run:
-        rows = obs.read_tree(gold_run)
-        if rows:
-            frame = obs.usgs_observations(rows)
-            built["usgs_daily"] = build_feed_tables("usgs_daily", frame, grid, root)
+        # ``grid_weekly`` is a wide table (48 columns); read only the five the feed needs so
+        # the build does not materialise every column across every week of 2020-2022.
+        frame = read_frame_glob(gold_run, columns=["grid_id", "week_date", "p7", "p14", "p28"])
+        if not frame.empty:
+            observations = obs.usgs_frame_observations(frame)
+            built["usgs_daily"] = build_feed_tables("usgs_daily", observations, grid, root)
     if silver_run and weekly_run:
         # The gage layer is best-effort: a station-side problem must not undo a good feed build.
         try:

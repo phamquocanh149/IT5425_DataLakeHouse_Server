@@ -99,3 +99,45 @@ def read_rows_glob(directory: str | Path, suffix: str = "*.parquet", columns=Non
     for path in sorted(base.rglob(suffix)):
         rows.extend(read_rows(path, columns=columns))
     return rows
+
+
+def read_frame_glob(directory: str | Path, suffix: str = "*.parquet", columns=None):
+    """Read a Parquet directory tree straight into one pandas DataFrame.
+
+    Unlike :func:`read_rows_glob`, this never builds an intermediate ``list[dict]`` (which is
+    large and column-blind for wide tables) and projects ``columns`` inside Arrow, so a wide
+    table can be read without materialising every column. Returns an empty frame when there is
+    nothing to read or the optional stack is absent for the source.
+
+    Files are read one at a time and concatenated with permissive type promotion, because the
+    medallion trees are not schema-uniform (for example an all-null ``p7`` week is written as a
+    null-typed column) and a single dataset scan rejects that mix.
+    """
+    base = Path(directory)
+    pd = _require_pandas()
+    files = sorted(str(path) for path in base.rglob(suffix)) if base.exists() else []
+    if not files:
+        return pd.DataFrame()
+    wanted = list(columns) if columns else None
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError:
+        frames = [pd.read_parquet(path, columns=wanted) for path in files]
+        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    tables = []
+    for path in files:
+        if wanted is not None:
+            try:
+                tables.append(pq.read_table(path, columns=wanted))
+                continue
+            except Exception:
+                table = pq.read_table(path)
+                tables.append(table.select([name for name in wanted if name in table.column_names]))
+                continue
+        tables.append(pq.read_table(path))
+    try:
+        table = pa.concat_tables(tables, promote_options="permissive")
+    except TypeError:  # older pyarrow without promote_options
+        table = pa.concat_tables(tables)
+    return table.to_pandas()
