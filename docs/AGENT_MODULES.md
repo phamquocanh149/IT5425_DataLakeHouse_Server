@@ -275,7 +275,7 @@ Package `datamart/` ghép 4 Gold (NLDAS/NOAA/USDM/USGS) thành bảng tuần
 - `datamart/cli.py` + `cli.py::datamart_build` — entry `climate-datamart-build`.
 - `orchestration/warehouse.py` — asset Dagster `warehouse_gold` (WAITING/SKIPPED/BUSY theo
   fingerprint + lock `.warehouse-build.lock`), job `warehouse_publish_all` /
-  `warehouse_backfill_all`, schedule phút `4-59/5`.
+  `warehouse_backfill_all`, schedule phút `4-59/30`.
 - `config.py` — `S3_BUCKET_WAREHOUSE`; `compose.yaml` — env + `WAREHOUSE_OUTPUT_DIR`; policy
   Get/Put warehouse trong `scripts/ops/minio-init.sh`.
 - `requirements-datamart.txt` / extra `datamart` — pandas/pyarrow tối thiểu.

@@ -322,7 +322,7 @@ medallion:
   medallion); `serving_feeds_{nldas,noaa,usdm,usgs}` phụ thuộc `{source}_silver` +
   `{source}_gold` + grid + catalog. Dependency dùng non-data `deps=` nên job serving-only
   **không** chạy lại medallion.
-- **Jobs/schedule**: `serving_publish_all` (schedule `*/5 * * * *`, chỉ serving, skip khi input
+- **Jobs/schedule**: `serving_publish_all` (schedule `2-59/30 * * * *`, chỉ serving, skip khi input
   không đổi), `serving_publish_<source>` (chạy tay theo nguồn), `serving_backfill_all`
   (medallion + serving cho backfill thủ công; đặt `config.force=true` để bỏ qua fingerprint).
 - **Idempotent**: fingerprint `(path, size, mtime-ns)` so với `_build_state.json` theo source;
@@ -355,7 +355,7 @@ Asset `warehouse_gold` (`orchestration/warehouse.py`) ghép 4 Gold thành bảng
   manifest sau) + pointer `snapshots/gold_merged/current.json`; upload qua `LayerStore` nên
   checksum/size được verify. Ghi local tại `WAREHOUSE_OUTPUT_DIR` (Compose:
   `/worker-cache/warehouse`).
-- **Jobs/schedule**: `warehouse_publish_all` (schedule phút `4-59/5`, chỉ warehouse),
+- **Jobs/schedule**: `warehouse_publish_all` (schedule phút `4-59/30`, chỉ warehouse),
   `warehouse_backfill_all` (medallion + serving + warehouse cho backfill tay). Lock build là
   `.warehouse-build.lock` (non-blocking; run trùng trả `BUSY`).
 - **Quyền**: user medallion cần Get/Put trên `climate-warehouse`

@@ -186,9 +186,9 @@ normalized/region=.../year=.../*.parquet
 
 Sau khi Bronze có file **VERIFIED**, server build nền:
 
-- **Tự động**: schedule Dagster `*/5 * * * *` (job `medallion_publish_all`) đã bật sẵn trong stack.
-- **Serving**: schedule `2-57/5 * * * *` (`serving_publish_all`) rebuild feed dashboard.
-- **Warehouse**: schedule `4-59/5 * * * *` (`warehouse_publish_all`) ghép 4 Gold thành bảng tuần
+- **Tự động**: schedule Dagster `*/30 * * * *` (job `medallion_publish_all`) đã bật sẵn trong stack.
+- **Serving**: schedule `2-59/30 * * * *` (`serving_publish_all`) rebuild feed dashboard.
+- **Warehouse**: schedule `4-59/30 * * * *` (`warehouse_publish_all`) ghép 4 Gold thành bảng tuần
   và đẩy snapshot lên bucket `climate-warehouse` khi **cả 4 nguồn đủ tuần**; chưa đủ thì chờ.
 - **Chạy ngay**: mở Dagster UI `http://127.0.0.1:3000` → **Jobs** →
   `medallion_publish_usdm|noaa|nldas|usgs` (hoặc `warehouse_publish_all`) → **Launch Run**.

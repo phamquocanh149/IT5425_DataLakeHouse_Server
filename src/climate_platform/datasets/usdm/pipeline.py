@@ -68,6 +68,24 @@ def run_pipeline(source, root, python, start=None, end=None, records=None):
         return _run(source, root, python, weeks, records)
 
 
+def _export_gold(root, weeks, report):
+    """Build the flat ``gold/data`` artifacts once the weekly products exist."""
+    if not (report["succeeded"] or report["skipped"]):
+        return None
+    built = {
+        entry["date"] for entry in report["weeks"] if entry["status"] in ("succeeded", "skipped")
+    }
+    selected = {day: shp for day, shp in weeks.items() if day in built}
+    try:
+        from climate_platform.datasets.usdm.gold_export import build_usdm_gold
+
+        return build_usdm_gold(root, weeks=selected)
+    except Exception as exc:
+        logger.error("usdm gold export failed: %s", type(exc).__name__)
+        report["gold_error"] = f"{type(exc).__name__}: {exc}"
+        return None
+
+
 def _run(source, root, python, weeks, records=None):
     records = dict(records or {})
     manager = CatalogService(MetadataManager(), object_repository)
@@ -102,6 +120,7 @@ def _run(source, root, python, weeks, records=None):
                 logger.error("usdm week=%s status=failed error_type=%s", day, type(exc).__name__)
             record_attempt(catalog, day, status, detail)
             report["weeks"].append({"date": day, "status": status, "error": detail})
+    report["gold"] = _export_gold(root, weeks, report)
     report_path = root / "last_run.json"
     temporary = root / "last_run.tmp"
     temporary.write_text(json.dumps(report, indent=2), encoding="utf-8")

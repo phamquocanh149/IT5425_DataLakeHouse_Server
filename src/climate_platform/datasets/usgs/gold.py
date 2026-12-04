@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 
 from climate_platform.datasets.usgs.aggregate import aggregate_week
+from climate_platform.datasets.usgs.gold_fill import build_derivatives
 from climate_platform.datasets.usgs.gold_validate import validate_gold
 from climate_platform.datasets.usgs.manifest import read, save, stage, verified
 from climate_platform.datasets.usgs.paths import default_gold_root
@@ -52,4 +53,5 @@ def gold(weekly_run, gold_root=None):
         write_json_atomic(run / "report.json", report)
         if not report["passed"]:
             raise ValueError(report)
+        m["gold_derivatives"] = build_derivatives(run, sr)
     return run

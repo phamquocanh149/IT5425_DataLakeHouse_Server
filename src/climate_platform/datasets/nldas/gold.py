@@ -17,14 +17,19 @@ from climate_platform.medallion.io import file_hash
 GOLD_INCOMPATIBLE = ("profile", "version", "grid_reference_sha256", "r25_policy")
 
 
-def build_metadata(product, grid_path, keep_r25):
+def build_metadata(product, grid_path, calendar_path, keep_r25):
     return {
         "product": product,
         "profile": spec.PROFILE,
         "version": "1.0",
         "grid_reference_sha256": file_hash(grid_path),
+        "calendar_reference_sha256": file_hash(calendar_path),
         "units": {name: unit for name, (_, unit) in spec.VARIABLES[product].items()},
+        "time_rule": spec.TIME_RULE,
+        "spatial_rule": spec.SPATIAL_RULE,
+        "temporal_rule": spec.TEMPORAL_RULE,
         "r25_policy": "keep" if keep_r25 else "drop",
+        "variables": spec.VARIABLES[product],
     }
 
 
@@ -49,8 +54,9 @@ def build_gold(
 
     references_dir = Path(references_dir)
     grid_path = references_dir / "grid_reference.parquet"
+    calendar_path = references_dir / "week_dates.csv"
     grid = references.load_references_grid(grid_path)
-    metadata = build_metadata(product, grid_path, keep_r25)
+    metadata = build_metadata(product, grid_path, calendar_path, keep_r25)
 
     paths = sorted(Path(silver_input).glob("year=*/data.parquet"))
     if not paths:

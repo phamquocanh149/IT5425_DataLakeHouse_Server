@@ -39,6 +39,7 @@ def main():
         "silver",
         "weekly",
         "gold",
+        "gold-fill",
         "validate-gold",
         "build-gold",
     }:

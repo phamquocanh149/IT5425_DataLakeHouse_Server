@@ -35,11 +35,11 @@ Resolution lives in `src/climate_platform/serving/inputs.py` (serving) and
 
 | job | selection | use |
 |---|---|---|
-| `medallion_publish_all`, `medallion_publish_{source}` | medallion | 5-minute `publish_schedule` |
-| `serving_publish_all` | serving only | `serving_schedule` minutes `2-57/5` (skips unchanged input) |
+| `medallion_publish_all`, `medallion_publish_{source}` | medallion | 30-minute `publish_schedule` |
+| `serving_publish_all` | serving only | `serving_schedule` minutes `2-59/30` (skips unchanged input) |
 | `serving_publish_{source}` | one source's serving | manual per-source rebuild |
 | `serving_backfill_all` | medallion + serving | manual/backfill; set `config.force=true` to rebuild |
-| `warehouse_publish_all` | warehouse only | `warehouse_schedule` minutes `4-59/5` (waits/skips) |
+| `warehouse_publish_all` | warehouse only | `warehouse_schedule` minutes `4-59/30` (waits/skips) |
 | `warehouse_backfill_all` | medallion + serving + warehouse | manual/backfill; set `config.force=true` to rebuild |
 
 Serving and warehouse assets use non-data `deps=`, so a serving/warehouse-only job does **not**

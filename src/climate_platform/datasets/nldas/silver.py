@@ -127,16 +127,10 @@ def build_metadata(product, grid_path, calendar_path):
         "grid_reference_sha256": file_hash(grid_path),
         "calendar_reference_sha256": file_hash(calendar_path),
         "units": {name: unit for name, (_, unit) in spec.VARIABLES[product].items()},
-        "time_rule": ("Timestamp convention: [Tuesday-7d 00:00, Tuesday 00:00); no hour shift."),
-        "spatial_rule": (
-            "APCP sum; others nested mean latitude then longitude; mask if missing fraction > 0.7."
-        ),
-        "temporal_rule": (
-            "APCP sum; others sum / 168; any invalid hour gives null for that variable."
-        ),
-        "land_fraction_policy": (
-            "Threshold 70% land (also 11 of 16); missing fraction > 0.7 is rejected."
-        ),
+        "time_rule": spec.TIME_RULE,
+        "spatial_rule": spec.SPATIAL_RULE,
+        "temporal_rule": spec.TEMPORAL_RULE,
+        "land_fraction_policy": spec.LAND_FRACTION_POLICY,
         "r25_policy": "keep",
         "variables": spec.VARIABLES[product],
     }

@@ -265,4 +265,10 @@ class UsdmPublisher:
                 for layer in ("silver", "gold"):
                     root = output_root / layer / f"source={self.source}"
                     artifacts += tree_artifacts(layer, root, self.key_prefix)
+                # Consolidated reference-style Gold files written by ``gold_export``.
+                artifacts += tree_artifacts(
+                    "gold",
+                    output_root / "gold" / "data",
+                    f"{self.key_prefix}/gold/data",
+                )
             return artifacts, result
