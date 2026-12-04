@@ -89,3 +89,71 @@ def test_outlier_flag_carries_hot_cell_location():
     assert outlier["where"]["cells"] == ["c1", "c2"]
     assert outlier["where"]["vMax"] == 9.0
     assert outlier["where"]["vMin"] == 7.0
+
+
+def test_isolated_hot_cells_raise_outlier_even_when_batch_z_is_small():
+    import json
+
+    from climate_platform.modules.monitor.rules import outlier_details
+
+    feature = {
+        "feature_id": "snod",
+        "mean": 0.12,
+        "mu": 0.02,
+        "sd": 0.04,
+        "z": 2.68,
+        "null_rate": 0.0,
+        "hot_cells": json.dumps(
+            [
+                {
+                    "id": "C6",
+                    "lon": -122.25,
+                    "lat": 48.75,
+                    "region": "NW",
+                    "state": "Washington",
+                    "v": 4.0,
+                },
+                {
+                    "id": "D8",
+                    "lon": -121.25,
+                    "lat": 45.75,
+                    "region": "NW",
+                    "state": "Oregon",
+                    "v": 4.0,
+                },
+            ]
+        ),
+    }
+    flags = slot_flags("nldas_hourly", _slot(), [feature])
+    outlier = next(flag for flag in flags if flag["type"] == "OUTLIER")
+    assert outlier["featureId"] == "snod"
+    assert outlier["where"]["region"] == "NW"
+    assert outlier["where"]["states"] == ["Oregon", "Washington"]
+    assert outlier["where"]["cells"] == ["C6", "D8"]
+
+    # Default threshold includes isolated hot-cell clusters; stricter threshold filters strictly by |z|.
+    assert outlier_details(feature) is not None
+    assert outlier_details(feature, threshold=8.0) is None
+
+
+def test_slot_flags_accepts_custom_catalog_data():
+    custom_catalog = {
+        "datasets": [
+            {
+                "id": "nldas",
+                "feeds": [
+                    {
+                        "id": "nldas_hourly",
+                        "latencyMin": 40,
+                        "slaMin": 60,
+                        "features": [{"id": "apcp", "range": [0, 5000]}],
+                    }
+                ],
+            }
+        ]
+    }
+    features = [{"feature_id": "apcp", "mean": 1200.0, "vmin": 0.0, "vmax": 2500.0, "z": 0.5}]
+    assert "OUT_OF_RANGE" in _types(slot_flags("nldas_hourly", _slot(), features))
+    assert "OUT_OF_RANGE" not in _types(
+        slot_flags("nldas_hourly", _slot(), features, catalog_data=custom_catalog)
+    )

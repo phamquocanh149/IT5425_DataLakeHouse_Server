@@ -11,6 +11,7 @@ always work.
 from __future__ import annotations
 
 import json
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,7 +67,7 @@ def _group(rows, key):
     return grouped
 
 
-def _batch(slot_row, features_by_slot, zones_by_slot):
+def _batch(slot_row, features_by_slot, zones_by_slot, *, catalog_data=None):
     slot = slot_row["slot"]
     features = {}
     for feature in features_by_slot.get(slot, []):
@@ -80,18 +81,29 @@ def _batch(slot_row, features_by_slot, zones_by_slot):
             "z": feature.get("z"),
             "min": feature.get("vmin"),
             "max": feature.get("vmax"),
-            "byZone": {},
+            "byZone": None,
             "hotCells": json.loads(hot) if hot else [],
         }
     for zone in zones_by_slot.get(slot, []):
         entry = features.setdefault(zone["feature_id"], {"byZone": {}})
-        entry.setdefault("byZone", {})[zone["zone_id"]] = [
+        if entry.get("byZone") is None:
+            entry["byZone"] = {}
+        entry["byZone"][zone["zone_id"]] = [
             zone.get("value"),
             zone.get("expected"),
             zone.get("sd"),
         ]
     feed_id = slot_row.get("feed_id")
-    flags = rules.slot_flags(feed_id, slot_row, features_by_slot.get(slot, []))
+    flags = rules.slot_flags(
+        feed_id, slot_row, features_by_slot.get(slot, []), catalog_data=catalog_data
+    )
+    region_rows = json.loads(slot_row.get("region_rows") or "{}")
+    if isinstance(catalog_data, dict) and catalog_data.get("regions"):
+        valid_regions = {
+            r["id"] for r in catalog_data["regions"] if isinstance(r, dict) and "id" in r
+        }
+        if valid_regions:
+            region_rows = {k: v for k, v in region_rows.items() if k in valid_regions}
     return {
         "id": slot_row.get("batch_id"),
         "feedId": feed_id,
@@ -102,7 +114,7 @@ def _batch(slot_row, features_by_slot, zones_by_slot):
         "latencyMin": slot_row.get("latency_min"),
         "rows": slot_row.get("rows"),
         "expectedRows": slot_row.get("expected_rows"),
-        "regionRows": json.loads(slot_row.get("region_rows") or "{}"),
+        "regionRows": region_rows,
         "columns": json.loads(slot_row.get("columns") or "[]"),
         "features": features,
         "extra": {},
@@ -112,7 +124,9 @@ def _batch(slot_row, features_by_slot, zones_by_slot):
     }
 
 
-def _feed_batches(feed_id, *, from_ms=None, to_ms=None, limit=2000, root=None) -> list[dict]:
+def _feed_batches(
+    feed_id, *, from_ms=None, to_ms=None, limit=2000, root=None, catalog_data=None
+) -> list[dict]:
     slots = _feed_rows(feed_id, "slots", root)
     if from_ms is not None:
         slots = [row for row in slots if row["slot"] >= from_ms]
@@ -121,10 +135,14 @@ def _feed_batches(feed_id, *, from_ms=None, to_ms=None, limit=2000, root=None) -
     slots = sorted(slots, key=lambda row: row["slot"])[-limit:]
     features_by_slot = _group(_feed_rows(feed_id, "features", root), "slot")
     zones_by_slot = _group(_feed_rows(feed_id, "zones", root), "slot")
-    return [_batch(row, features_by_slot, zones_by_slot) for row in slots]
+    return [
+        _batch(row, features_by_slot, zones_by_slot, catalog_data=catalog_data) for row in slots
+    ]
 
 
-def batches(feed_id=None, *, from_ms=None, to_ms=None, limit=2000, root=None) -> list[dict]:
+def batches(
+    feed_id=None, *, from_ms=None, to_ms=None, limit=2000, root=None, catalog_data=None
+) -> list[dict]:
     """Return batches for one feed, or every catalog feed when ``feed_id`` is omitted.
 
     ``limit`` applies per feed so one busy feed cannot hide the others. The dashboard calls
@@ -132,10 +150,95 @@ def batches(feed_id=None, *, from_ms=None, to_ms=None, limit=2000, root=None) ->
     """
     root = _frozen_root(root)
     if feed_id:
-        return _feed_batches(feed_id, from_ms=from_ms, to_ms=to_ms, limit=limit, root=root)
+        return _feed_batches(
+            feed_id,
+            from_ms=from_ms,
+            to_ms=to_ms,
+            limit=limit,
+            root=root,
+            catalog_data=catalog_data,
+        )
     rows: list[dict] = []
-    for feed in _catalog_feeds(catalog(root)):
-        rows.extend(_feed_batches(feed["id"], from_ms=from_ms, to_ms=to_ms, limit=limit, root=root))
+    for feed in _catalog_feeds(catalog_data or catalog(root)):
+        rows.extend(
+            _feed_batches(
+                feed["id"],
+                from_ms=from_ms,
+                to_ms=to_ms,
+                limit=limit,
+                root=root,
+                catalog_data=catalog_data,
+            )
+        )
+    return rows
+
+
+def _feed_outliers(
+    feed_id,
+    *,
+    from_ms=None,
+    to_ms=None,
+    feature=None,
+    threshold=rules.OUTLIER_Z,
+    limit=2000,
+    root=None,
+) -> list[dict]:
+    rows = _feed_rows(feed_id, "features", root)
+    items: list[dict] = []
+    for row in rows:
+        slot = row.get("slot")
+        if slot is None:
+            continue
+        if from_ms is not None and slot < from_ms:
+            continue
+        if to_ms is not None and slot > to_ms:
+            continue
+        if feature is not None and row.get("feature_id") != feature:
+            continue
+        details = rules.outlier_details(row, threshold=threshold)
+        if details is None:
+            continue
+        items.append({"feedId": feed_id, "slot": slot, **details})
+    items.sort(key=lambda item: (item["slot"], abs(item["z"]) if item["z"] is not None else -1.0))
+    return items[-limit:]
+
+
+def outliers(
+    feed_id=None,
+    *,
+    from_ms=None,
+    to_ms=None,
+    feature=None,
+    threshold=rules.OUTLIER_Z,
+    limit=2000,
+    root=None,
+    catalog_data=None,
+) -> list[dict]:
+    """Return outlier DTOs from serving feature tables for one or every catalog feed."""
+    root = _frozen_root(root)
+    if feed_id:
+        return _feed_outliers(
+            feed_id,
+            from_ms=from_ms,
+            to_ms=to_ms,
+            feature=feature,
+            threshold=threshold,
+            limit=limit,
+            root=root,
+        )
+    rows: list[dict] = []
+    for feed in _catalog_feeds(catalog_data or catalog(root)):
+        rows.extend(
+            _feed_outliers(
+                feed["id"],
+                from_ms=from_ms,
+                to_ms=to_ms,
+                feature=feature,
+                threshold=threshold,
+                limit=limit,
+                root=root,
+            )
+        )
     return rows
 
 
@@ -249,9 +352,66 @@ def _gage(row) -> dict:
     }
 
 
+_GRID_META_CACHE: dict[str, dict[str, dict]] = {}
+
+
+def _grid_metadata(root=None) -> dict[str, dict]:
+    """Load optional cell_id -> {lon, lat, state, region, dir, corn} lookup for spatial cells."""
+    base = _root(root)
+    cache_key = str(base.resolve()) if base.exists() else str(base)
+    cached = _GRID_META_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    lookup: dict[str, dict] = {}
+    grid_parquet = base / "grid" / "v1" / "cells.parquet"
+    if grid_parquet.is_file():
+        for row in read_rows(grid_parquet):
+            cid = row.get("cell_id") or row.get("grid")
+            if cid:
+                lookup[str(cid)] = row
+    else:
+        for parent in base.parents:
+            candidate = parent / "source" / "grid_catalog.json"
+            if candidate.is_file():
+                try:
+                    data = json.loads(candidate.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    break
+                for row in data.get("rows", []):
+                    cid = row.get("grid") or row.get("cell_id")
+                    if cid:
+                        lookup[str(cid)] = row
+                break
+    _GRID_META_CACHE[cache_key] = lookup
+    return lookup
+
+
+def _finite(val):
+    return None if isinstance(val, float) and not math.isfinite(val) else val
+
+
+def _enrich_cell(row: dict, grid_meta: dict[str, dict]) -> dict:
+    if row.get("lon") is not None and row.get("lat") is not None:
+        return row
+    cid = row.get("cell_id")
+    meta = grid_meta.get(str(cid)) if cid is not None else None
+    if not meta:
+        return row
+    merged = dict(row)
+    for key in ("lon", "lat", "state", "region", "dir", "corn"):
+        val = _finite(meta.get(key))
+        if merged.get(key) is None and val is not None:
+            merged[key] = val
+    return merged
+
+
 def spatial(*, at_ms=None, root=None) -> dict:
     root = _frozen_root(root)
     (day, hour), cells = _latest_cells(root, at_ms)
+    if cells and any(row.get("lon") is None or row.get("lat") is None for row in cells):
+        grid_meta = _grid_metadata(root)
+        if grid_meta:
+            cells = [_enrich_cell(row, grid_meta) for row in cells]
     gages = []
     stations_root = _root(root) / "usgs" / "stations"
     if stations_root.exists():
@@ -296,8 +456,130 @@ def _recent_cell_slots(root, limit=24):
     return [(day, hour, read_rows(path)) for day, hour, path in files]
 
 
+def _forecast_meta(root) -> dict | None:
+    path = serving_paths.forecast_drought_meta_path(root=root)
+    if Path(path).is_file():
+        return read_json(path)
+    return None
+
+
+def _region_forecast_item(row: dict) -> dict:
+    target_week = str(row["target_week"])
+    return {
+        "regionId": row.get("region_id"),
+        "asOfWeek": row.get("as_of_week"),
+        "targetWeek": target_week,
+        "targetSlot": _epoch_ms(target_week),
+        "horizonWeeks": int(row.get("horizon_weeks") or 1),
+        "cells": int(row.get("cells") or 0),
+        "meanCurrentLevel": row.get("mean_current_level"),
+        "meanPredictedLevel": row.get("mean_predicted_level"),
+        "meanExpectedLevel": row.get("mean_expected_level"),
+        "d2PlusShare": row.get("d2_plus_share"),
+        "worseningShare": row.get("worsening_share"),
+        "improvingShare": row.get("improving_share"),
+        "modelId": row.get("model_id"),
+    }
+
+
+def _cell_forecast_item(row: dict) -> dict:
+    target_week = str(row["target_week"])
+    return {
+        "id": row.get("cell_id"),
+        "lon": row.get("lon"),
+        "lat": row.get("lat"),
+        "region": row.get("region"),
+        "state": row.get("state"),
+        "corn": bool(row.get("corn")),
+        "asOfWeek": row.get("as_of_week"),
+        "targetWeek": target_week,
+        "targetSlot": _epoch_ms(target_week),
+        "horizonWeeks": int(row.get("horizon_weeks") or 1),
+        "currentLevel": row.get("current_level"),
+        "currentLabel": row.get("current_label"),
+        "predictedLevel": row.get("predicted_level"),
+        "predictedLabel": row.get("predicted_label"),
+        "deltaLevel": row.get("delta_level"),
+        "expectedLevel": row.get("expected_level"),
+        "confidence": row.get("confidence"),
+        "probabilities": {
+            "0": row.get("prob_0"),
+            "D0": row.get("prob_d0"),
+            "D1": row.get("prob_d1"),
+            "D2": row.get("prob_d2"),
+            "D3": row.get("prob_d3"),
+            "D4": row.get("prob_d4"),
+        },
+        "modelId": row.get("model_id"),
+    }
+
+
+def _region_outlook_fc(region_id: str, root) -> list[dict]:
+    path = serving_paths.forecast_drought_regions_path(root=root)
+    if not Path(path).is_file():
+        return []
+    items = []
+    for row in read_rows(path):
+        if row.get("region_id") != region_id:
+            continue
+        target_week = str(row["target_week"])
+        items.append(
+            {
+                "t": _epoch_ms(target_week),
+                "weekDate": target_week,
+                "asOfWeek": row.get("as_of_week"),
+                "v": row.get("mean_predicted_level"),
+                "expected": row.get("mean_expected_level"),
+                "d2": row.get("d2_plus_share"),
+                "worseningShare": row.get("worsening_share"),
+                "improvingShare": row.get("improving_share"),
+                "horizonWeeks": int(row.get("horizon_weeks") or 1),
+                "modelId": row.get("model_id"),
+            }
+        )
+    items.sort(key=lambda item: item["t"])
+    return items
+
+
+def drought_forecast_model(*, root=None) -> dict:
+    """Return active 4-source drought Random Forest metadata, metrics, and feature importances."""
+    root = _frozen_root(root)
+    meta = _forecast_meta(root)
+    return {"available": meta is not None, "model": meta}
+
+
+def drought_forecast_regions(*, root=None) -> dict:
+    """Return region-level t+1 drought forecast summaries from the active serving version."""
+    root = _frozen_root(root)
+    meta = _forecast_meta(root)
+    path = serving_paths.forecast_drought_regions_path(root=root)
+    regions = (
+        [_region_forecast_item(row) for row in read_rows(path)] if Path(path).is_file() else []
+    )
+    return {"available": bool(regions), "meta": meta, "regions": regions}
+
+
+def drought_forecast(
+    *, region: str | None = None, state: str | None = None, limit: int = 5000, root=None
+) -> dict:
+    """Return cell-level t+1 drought predictions from the active serving version."""
+    root = _frozen_root(root)
+    meta = _forecast_meta(root)
+    path = serving_paths.forecast_drought_cells_path(root=root)
+    if not Path(path).is_file():
+        return {"available": False, "meta": meta, "count": 0, "cells": []}
+    rows = read_rows(path)
+    if region is not None:
+        rows = [row for row in rows if row.get("region") == region]
+    if state is not None:
+        wanted = state.strip().lower()
+        rows = [row for row in rows if str(row.get("state") or "").strip().lower() == wanted]
+    cells = [_cell_forecast_item(row) for row in rows[:limit]]
+    return {"available": True, "meta": meta, "count": len(cells), "cells": cells}
+
+
 def outlook(region_id, *, root=None) -> dict:
-    """Region outlook from the last N hourly cells (hist soil moisture + USDM level series)."""
+    """Region outlook from the last N hourly cells + t+1 drought RF forecast when available."""
     root = _frozen_root(root)
     recent = _recent_cell_slots(root, limit=24)
     hist = []
@@ -318,12 +600,13 @@ def outlook(region_id, *, root=None) -> dict:
         if levels:
             d2 = sum(1 for level in levels if level >= 3) / len(levels)
             usdm.append({"t": stamp, "v": sum(levels) / len(levels), "d2": d2})
+    fc = _region_outlook_fc(region_id, root)
     return {
         "regionId": region_id,
         "at": at,
         "cells": cells_count,
         "hist": hist,
         "usdm": usdm,
-        "fc": [],
-        "method": "serving-cells",
+        "fc": fc,
+        "method": "serving-cells+rf-t1" if fc else "serving-cells",
     }

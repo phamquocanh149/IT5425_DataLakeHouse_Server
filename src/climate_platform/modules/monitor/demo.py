@@ -202,6 +202,27 @@ class DemoAlertStore:
         return None
 
 
+def _normalize_synthetic_catalog(catalog_data: dict, serving_dir: Path) -> dict:
+    """Align synthetic fixture weekly ``weekday`` with JS ``Date.getUTCDay()`` (0=Sun..6=Sat)."""
+    if not isinstance(catalog_data, dict) or not catalog_data.get("synthetic"):
+        return catalog_data
+    normalized = copy.deepcopy(catalog_data)
+    for dataset in normalized.get("datasets", []):
+        for feed in dataset.get("feeds", []):
+            if feed.get("cadence") != "weekly":
+                continue
+            try:
+                slots = service._feed_rows(feed["id"], "slots", serving_dir)
+            except RuntimeError:
+                slots = []
+            if slots:
+                sample_slot = slots[-1].get("slot")
+                if sample_slot is not None:
+                    dt = datetime.fromtimestamp(sample_slot / 1000.0, tz=timezone.utc)
+                    feed["weekday"] = (dt.weekday() + 1) % 7
+    return normalized
+
+
 class DemoScenarioContext:
     """Read-only serving tree + isolated in-memory alert store and SSE bus for one scenario."""
 
@@ -212,7 +233,9 @@ class DemoScenarioContext:
         self.bus = EventBus()
         self._lock = threading.Lock()
         self._scanned = False
-        self._catalog_data = service.catalog(root=serving_dir)
+        self._catalog_data = _normalize_synthetic_catalog(
+            service.catalog(root=serving_dir), serving_dir
+        )
         self._as_of_ms: int | None = None
 
     @property

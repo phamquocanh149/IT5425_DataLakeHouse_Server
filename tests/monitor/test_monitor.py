@@ -90,3 +90,87 @@ def test_outlook_degrades_to_empty_without_files(monitor_env):
     result = service.outlook("NE")
     assert result["hist"] == [] and result["usdm"] == []
     assert result["regionId"] == "NE"
+
+
+def test_outliers_filters_by_feed_time_feature_and_threshold(monitor_env, monkeypatch):
+    import json
+
+    hot = json.dumps(
+        [
+            {
+                "id": "C6",
+                "lon": -122.25,
+                "lat": 48.75,
+                "region": "NW",
+                "state": "Washington",
+                "v": 4.0,
+            }
+        ]
+    )
+
+    def fake_rows(feed_id, table, root=None):
+        if table != "features" or feed_id != "nldas_hourly":
+            return []
+        return [
+            {
+                "slot": 1687824000000,
+                "feature_id": "snod",
+                "mean": 0.12,
+                "mu": 0.02,
+                "sd": 0.04,
+                "z": 2.68,
+                "hot_cells": hot,
+            },
+            {
+                "slot": 1688428800000,
+                "feature_id": "soilm",
+                "mean": 49.9,
+                "mu": 20.0,
+                "sd": 3.1,
+                "z": 9.6,
+                "hot_cells": None,
+            },
+            {
+                "slot": 1688428800000,
+                "feature_id": "tsoil",
+                "mean": 295.0,
+                "mu": 294.5,
+                "sd": 1.2,
+                "z": 0.4,
+                "hot_cells": None,
+            },
+        ]
+
+    monkeypatch.setattr(service, "_feed_rows", fake_rows)
+
+    all_items = service.outliers("nldas_hourly")
+    assert [item["featureId"] for item in all_items] == ["snod", "soilm"]
+    assert all_items[0]["severity"] == "warning"
+    assert all_items[0]["hotCells"][0]["id"] == "C6"
+    assert all_items[0]["where"]["region"] == "NW"
+    assert all_items[1]["where"] is None
+
+    strict = service.outliers("nldas_hourly", threshold=8.0)
+    assert [item["featureId"] for item in strict] == ["soilm"]
+
+    by_feature = service.outliers("nldas_hourly", feature="snod", from_ms=1687824000000)
+    assert len(by_feature) == 1 and by_feature[0]["featureId"] == "snod"
+
+
+def test_demo_alert_store_never_creates_sqlite_ledger(monitor_env):
+    from climate_platform.modules.monitor.demo import DemoAlertStore
+
+    store = DemoAlertStore()
+    created = store.upsert_grouped(
+        rule_id="OUTLIER",
+        feed_id="nldas_hourly",
+        severity="warning",
+        message="OUTLIER · nldas_hourly · snod",
+        slot=1687824000000,
+        feature_id="snod",
+        where={"region": "NW", "cells": ["C6"]},
+    )
+    assert created["type"] == "OUTLIER"
+    assert created["where"]["region"] == "NW"
+    assert store.set_status(created["id"], "ack")["status"] == "ack"
+    assert not alerts.db_path().exists()

@@ -100,6 +100,11 @@ class Settings(BaseSettings):
 
     # Monitoring dashboard API (serving layer). Opt out with ENABLE_MONITOR=false.
     ENABLE_MONITOR: bool = True
+    # Read-only directory containing fallback scenario fixtures (e.g. OUTLIER).
+    MONITOR_DEMO_DIR: str = "test-data/artifacts/isolated"
+    # Optional scenario name (e.g. "OUTLIER") served automatically on /api/* whenever live
+    # serving has no crawled data yet; switches immediately to live data once serving is populated.
+    MONITOR_DEMO_FALLBACK: str = ""
     # /api/* exposes every serving dataset and mutates the alert ledger; require an API key
     # (or a Portal session when Portal is enabled) unless explicitly disabled for a demo.
     MONITOR_AUTH_REQUIRED: bool = True
@@ -237,6 +242,12 @@ class Settings(BaseSettings):
     def serving_path(self) -> Path:
         """Local read-optimised serving layer for the monitoring dashboard (``/api/*``)."""
         return self.local_data_dir / "serving"
+
+    @property
+    def monitor_demo_path(self) -> Path:
+        """Read-only root containing isolated monitor demo scenarios."""
+        path = Path(self.MONITOR_DEMO_DIR)
+        return path if path.is_absolute() else self.BASE_DIR / path
 
     @property
     def warehouse_path(self) -> Path:

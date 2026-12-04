@@ -15,6 +15,7 @@ x-medallion-environment: &medallion-environment
   MEDALLION_S3_SECRET_KEY: ${MEDALLION_S3_SECRET_KEY:?Set MEDALLION_S3_SECRET_KEY}
   MEDALLION_PUBLISH_CACHE_ROOT: /worker-cache
   WAREHOUSE_OUTPUT_DIR: /worker-cache/warehouse
+  ML_MODEL_DIR: /worker-cache/models
   USDM_GIS_PYTHON: /usr/local/bin/python
   DAGSTER_HOME: /dagster-home
   HOME: /dagster-home
@@ -54,10 +55,14 @@ services:
       MAX_FILE_SIZE_BYTES: ${MAX_FILE_SIZE_BYTES:-20971520}
       CHUNK_SIZE_BYTES: ${CHUNK_SIZE_BYTES:-1048576}
       ENABLE_MONITOR: ${ENABLE_MONITOR:-true}
+      MONITOR_AUTH_REQUIRED: ${MONITOR_AUTH_REQUIRED:-false}
+      MONITOR_DEMO_DIR: ${MONITOR_DEMO_DIR:-/app/test-data/artifacts/isolated}
+      MONITOR_DEMO_FALLBACK: ${MONITOR_DEMO_FALLBACK:-OUTLIER}
     volumes:
       - bronze:/storage/data_lake
       - serving:/storage/data_lake/serving
       - registry:/storage/metadata
+      - ./test-data:/app/test-data:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2)"]
       interval: 10s

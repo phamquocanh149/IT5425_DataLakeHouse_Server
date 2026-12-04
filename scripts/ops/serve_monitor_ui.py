@@ -1,7 +1,7 @@
 """Serve ``monitor-ui`` locally and sync its in-memory catalog with ``?api=...``.
 
 Reads the static ``monitor-ui`` directory strictly read-only (never modifies the frontend repo).
-When opened with ``?api=http://127.0.0.1:8000/demo/OUTLIER`` (or any live/demo API base), it
+When opened with ``?api=http://127.0.0.1:8000``, it
 injects a small synchronous catalog-sync snippet after ``js/config.js`` so ``App.feedById``,
 ``App.featureByKey``, and ``App.CONFIG.gridDeg`` match the backend's ``/api/catalog`` (e.g.
 weekly Tuesday slots and 0.5-degree grid for synthetic fixtures, or hourly/daily for live data).
@@ -96,9 +96,7 @@ def main(argv=None) -> int:
 
     server = ThreadingHTTPServer((args.host, args.port), BoundHandler)
     print(f"Serving monitor-ui from {ui_dir} on http://{args.host}:{args.port}")
-    print(f"  Demo Outlier: http://{args.host}:{args.port}/?api=http://127.0.0.1:8000/demo/OUTLIER")
-    print(f"  Demo All:     http://{args.host}:{args.port}/?api=http://127.0.0.1:8000/demo/ALL")
-    print(f"  Live Data:    http://{args.host}:{args.port}/?api=http://127.0.0.1:8000")
+    print(f"  Dashboard: http://{args.host}:{args.port}/?api=http://127.0.0.1:8000")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

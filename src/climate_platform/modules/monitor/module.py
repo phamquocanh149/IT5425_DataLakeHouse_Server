@@ -1,4 +1,4 @@
-"""Monitor module wiring: expose the dashboard ``/api/*`` router."""
+"""Monitor module wiring: expose the single dashboard ``/api/*`` router."""
 
 from fastapi import APIRouter
 
