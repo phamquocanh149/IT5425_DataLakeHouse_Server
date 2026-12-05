@@ -65,13 +65,11 @@ def monitor_router() -> APIRouter:
                     limit=limit,
                 )
             demo_rows = _guarded(
-                service.batches,
+                ctx.batches,
                 feedId,
                 from_ms=from_ms,
                 to_ms=to_ms,
                 limit=limit,
-                root=ctx.serving_dir,
-                catalog_data=ctx.catalog_data,
             )
             return [{**row, "source": "test-data"} for row in demo_rows]
         live_rows = _guarded(service.batches, feedId, from_ms=from_ms, to_ms=to_ms, limit=limit)
@@ -92,7 +90,7 @@ def monitor_router() -> APIRouter:
         if ctx is not None:
             if has_live:
                 return _guarded(demo_store.merge_spatial, ctx, at_ms=at)
-            return _guarded(service.spatial, at_ms=at, root=ctx.serving_dir)
+            return _guarded(ctx.spatial, at_ms=at)
         return _guarded(service.spatial, at_ms=at)
 
     @router.get("/usdm/history")
@@ -101,7 +99,7 @@ def monitor_router() -> APIRouter:
         if ctx is not None:
             if has_live:
                 return _guarded(demo_store.merge_usdm_history, ctx, weeks=weeks)
-            return _guarded(service.usdm_history, weeks=weeks, root=ctx.serving_dir)
+            return _guarded(ctx.usdm_history, weeks=weeks)
         return _guarded(service.usdm_history, weeks=weeks)
 
     @router.get("/regions/{region_id}/outlook")
@@ -110,7 +108,7 @@ def monitor_router() -> APIRouter:
         if ctx is not None:
             if has_live:
                 return _guarded(demo_store.merge_outlook, ctx, region_id)
-            return _guarded(service.outlook, region_id, root=ctx.serving_dir)
+            return _guarded(ctx.outlook, region_id)
         return _guarded(service.outlook, region_id)
 
     @router.get("/forecast/drought")
@@ -152,15 +150,13 @@ def monitor_router() -> APIRouter:
                     limit=limit,
                 )
             return _guarded(
-                service.outliers,
+                ctx.outliers,
                 feedId,
                 from_ms=from_ms,
                 to_ms=to_ms,
                 feature=feature,
                 threshold=threshold,
                 limit=limit,
-                root=ctx.serving_dir,
-                catalog_data=ctx.catalog_data,
             )
         return _guarded(
             service.outliers,

@@ -8,12 +8,13 @@ code, while storing alert state strictly in memory so production ``data_lake/ser
 
 from __future__ import annotations
 
+import calendar
 import copy
 import re
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from climate_platform.common.errors import PortalError
@@ -24,6 +25,84 @@ from climate_platform.modules.monitor.alerts import VALID_STATUSES
 from climate_platform.modules.monitor.events import EventBus
 
 _SCENARIO_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_BATCH_DATE_RE = re.compile(r"(?<!\d)(\d{8})(?!\d)")
+_DAY_MS = 86_400_000
+
+
+def _parse_anchor_date(raw: str | None) -> date | None:
+    """Parse ``YYYY-MM-DD`` or ``YYYY-MM`` (resolved to last day of month) into a UTC date."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return None
+    if re.fullmatch(r"\d{4}-\d{2}", text):
+        year, month = int(text[:4]), int(text[5:7])
+        if 1 <= month <= 12:
+            return date(year, month, calendar.monthrange(year, month)[1])
+    return None
+
+
+def _shift_ms_val(val: int | None, shift_ms: int) -> int | None:
+    return None if val is None else int(val) + shift_ms
+
+
+def _shift_iso_day(day_str: str | None, shift_days: int) -> str | None:
+    if not day_str or not shift_days:
+        return day_str
+    try:
+        return (date.fromisoformat(str(day_str)) + timedelta(days=shift_days)).isoformat()
+    except ValueError:
+        return day_str
+
+
+def _shift_batch_id(batch_id: str | None, shift_days: int) -> str | None:
+    if not batch_id or not shift_days:
+        return batch_id
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(1)
+        year, month, day = int(token[:4]), int(token[4:6]), int(token[6:8])
+        if not (2000 <= year <= 2100):
+            return token
+        try:
+            shifted = date(year, month, day) + timedelta(days=shift_days)
+        except ValueError:
+            return token
+        return shifted.strftime("%Y%m%d")
+
+    return _BATCH_DATE_RE.sub(_replace, str(batch_id))
+
+
+class _ShiftingAlertStore:
+    """Proxy for :func:`rules.scan` that shifts scanned demo timestamps/batch IDs."""
+
+    def __init__(self, target: DemoAlertStore, shift_ms: int, shift_days: int) -> None:
+        self._target = target
+        self._shift_ms = shift_ms
+        self._shift_days = shift_days
+
+    def upsert_grouped(self, *, slot: int | None = None, batch_id: str | None = None, **kwargs):
+        return self._target.upsert_grouped(
+            slot=_shift_ms_val(slot, self._shift_ms),
+            batch_id=_shift_batch_id(batch_id, self._shift_days),
+            **kwargs,
+        )
+
+    def create(self, *, slot: int | None = None, meta: dict | None = None, **kwargs):
+        shifted_meta = copy.deepcopy(meta) if meta else None
+        if shifted_meta and self._shift_days and shifted_meta.get("batchIds"):
+            shifted_meta["batchIds"] = [
+                _shift_batch_id(bid, self._shift_days) for bid in shifted_meta["batchIds"]
+            ]
+        return self._target.create(
+            slot=_shift_ms_val(slot, self._shift_ms),
+            meta=shifted_meta,
+            **kwargs,
+        )
 
 
 def _now_iso() -> str:
@@ -226,9 +305,16 @@ def _normalize_synthetic_catalog(catalog_data: dict, serving_dir: Path) -> dict:
 class DemoScenarioContext:
     """Read-only serving tree + isolated in-memory alert store and SSE bus for one scenario."""
 
-    def __init__(self, scenario: str, serving_dir: Path) -> None:
+    def __init__(
+        self,
+        scenario: str,
+        serving_dir: Path,
+        *,
+        anchor_date: str | None = None,
+    ) -> None:
         self.scenario = scenario
         self.serving_dir = serving_dir
+        self.anchor_date = (anchor_date or "").strip()
         self.alerts = DemoAlertStore()
         self.bus = EventBus()
         self._lock = threading.Lock()
@@ -237,14 +323,149 @@ class DemoScenarioContext:
             service.catalog(root=serving_dir), serving_dir
         )
         self._as_of_ms: int | None = None
+        self.shift_days, self.shift_ms = self._compute_shift(self.anchor_date)
+
+    def _compute_shift(self, anchor_raw: str) -> tuple[int, int]:
+        target_day = _parse_anchor_date(anchor_raw)
+        if target_day is None:
+            return 0, 0
+        try:
+            raw_status = service.status(root=self.serving_dir)
+        except RuntimeError:
+            return 0, 0
+        latest_slots = [
+            feed["latestSlot"]
+            for feed in raw_status.get("feeds", [])
+            if feed.get("latestSlot") is not None
+        ]
+        if not latest_slots:
+            return 0, 0
+        raw_day = datetime.fromtimestamp(max(latest_slots) / 1000.0, tz=timezone.utc).date()
+        # Snap by whole weeks so weekly feeds keep exact weekday alignment (e.g. Tuesday = 2).
+        snapped_days = ((target_day - raw_day).days // 7) * 7
+        return snapped_days, snapped_days * _DAY_MS
 
     @property
     def catalog_data(self) -> dict:
         return self._catalog_data
 
+    def batches(
+        self,
+        feed_id: str | None = None,
+        *,
+        from_ms: int | None = None,
+        to_ms: int | None = None,
+        limit: int = 2000,
+    ) -> list[dict]:
+        raw_from = None if from_ms is None else from_ms - self.shift_ms
+        raw_to = None if to_ms is None else to_ms - self.shift_ms
+        rows = service.batches(
+            feed_id,
+            from_ms=raw_from,
+            to_ms=raw_to,
+            limit=limit,
+            root=self.serving_dir,
+            catalog_data=self._catalog_data,
+        )
+        if not self.shift_ms:
+            return rows
+        shifted = []
+        for row in rows:
+            item = dict(row)
+            item["id"] = _shift_batch_id(item.get("id"), self.shift_days)
+            item["slot"] = _shift_ms_val(item.get("slot"), self.shift_ms)
+            item["startedAt"] = _shift_ms_val(item.get("startedAt"), self.shift_ms)
+            item["arrivedAt"] = _shift_ms_val(item.get("arrivedAt"), self.shift_ms)
+            shifted.append(item)
+        return shifted
+
+    def outliers(
+        self,
+        feed_id: str | None = None,
+        *,
+        from_ms: int | None = None,
+        to_ms: int | None = None,
+        feature: str | None = None,
+        threshold: float = rules.OUTLIER_Z,
+        limit: int = 2000,
+    ) -> list[dict]:
+        raw_from = None if from_ms is None else from_ms - self.shift_ms
+        raw_to = None if to_ms is None else to_ms - self.shift_ms
+        rows = service.outliers(
+            feed_id,
+            from_ms=raw_from,
+            to_ms=raw_to,
+            feature=feature,
+            threshold=threshold,
+            limit=limit,
+            root=self.serving_dir,
+            catalog_data=self._catalog_data,
+        )
+        if not self.shift_ms:
+            return rows
+        return [{**row, "slot": _shift_ms_val(row.get("slot"), self.shift_ms)} for row in rows]
+
+    def spatial(self, *, at_ms: int | None = None) -> dict:
+        raw_at = None if at_ms is None else at_ms - self.shift_ms
+        payload = service.spatial(at_ms=raw_at, root=self.serving_dir)
+        if not self.shift_ms:
+            return payload
+        return {
+            **payload,
+            "at": _shift_ms_val(payload.get("at"), self.shift_ms),
+            "usdmSlot": _shift_ms_val(payload.get("usdmSlot"), self.shift_ms),
+        }
+
+    def usdm_history(self, *, weeks: int | None = None) -> list[dict]:
+        series = service.usdm_history(weeks=weeks, root=self.serving_dir)
+        if not self.shift_ms:
+            return series
+        return [
+            {
+                **item,
+                "slot": _shift_ms_val(item.get("slot"), self.shift_ms),
+                "weekDate": _shift_iso_day(item.get("weekDate"), self.shift_days),
+            }
+            for item in series
+        ]
+
+    def outlook(self, region_id: str) -> dict:
+        payload = service.outlook(region_id, root=self.serving_dir)
+        if not self.shift_ms:
+            return payload
+        return {
+            **payload,
+            "at": _shift_ms_val(payload.get("at"), self.shift_ms),
+            "hist": [
+                {**pt, "t": _shift_ms_val(pt.get("t"), self.shift_ms)}
+                for pt in payload.get("hist", [])
+            ],
+            "usdm": [
+                {**pt, "t": _shift_ms_val(pt.get("t"), self.shift_ms)}
+                for pt in payload.get("usdm", [])
+            ],
+            "fc": [
+                {
+                    **pt,
+                    "t": _shift_ms_val(pt.get("t"), self.shift_ms),
+                    "weekDate": _shift_iso_day(pt.get("weekDate"), self.shift_days),
+                    "asOfWeek": _shift_iso_day(pt.get("asOfWeek"), self.shift_days),
+                }
+                for pt in payload.get("fc", [])
+            ],
+        }
+
     def status_payload(self) -> dict:
         """Return serving status anchored 1h past the newest batch so UI windows include it."""
         payload = service.status(root=self.serving_dir)
+        if self.shift_ms:
+            for feed in payload.get("feeds", []):
+                feed["latestSlot"] = _shift_ms_val(feed.get("latestSlot"), self.shift_ms)
+                feed["nextSlot"] = _shift_ms_val(feed.get("nextSlot"), self.shift_ms)
+            payload["nextSlot"] = {
+                fid: _shift_ms_val(slot, self.shift_ms)
+                for fid, slot in payload.get("nextSlot", {}).items()
+            }
         now_ms = self._as_of_ms
         if now_ms is None:
             latest_slots = [
@@ -269,6 +490,11 @@ class DemoScenarioContext:
             return self._as_of_ms
         return int(time.time() * 1000)
 
+    def _scan_store(self):
+        if not self.shift_ms:
+            return self.alerts
+        return _ShiftingAlertStore(self.alerts, self.shift_ms, self.shift_days)
+
     def ensure_scanned(self) -> None:
         if self._scanned:
             return
@@ -277,7 +503,7 @@ class DemoScenarioContext:
                 return
             rules.scan(
                 root=self.serving_dir,
-                alert_store=self.alerts,
+                alert_store=self._scan_store(),
                 catalog_data=self._catalog_data,
             )
             self._scanned = True
@@ -288,14 +514,14 @@ class DemoScenarioContext:
             self._scanned = False
             result = rules.scan(
                 root=self.serving_dir,
-                alert_store=self.alerts,
+                alert_store=self._scan_store(),
                 catalog_data=self._catalog_data,
             )
             self._scanned = True
             return {"scenario": self.scenario, "reset": True, **result}
 
 
-_CONTEXTS: dict[tuple[str, str], DemoScenarioContext] = {}
+_CONTEXTS: dict[tuple[str, str, str], DemoScenarioContext] = {}
 _CONTEXT_LOCK = threading.Lock()
 
 
@@ -340,13 +566,21 @@ def list_scenarios(*, root: str | Path | None = None) -> list[str]:
     return scenarios
 
 
-def get_context(scenario: str, *, root: str | Path | None = None) -> DemoScenarioContext:
+def get_context(
+    scenario: str,
+    *,
+    root: str | Path | None = None,
+    anchor_date: str | None = None,
+) -> DemoScenarioContext:
     serving_dir = resolve_scenario_serving(scenario, root=root)
-    key = (str(serving_dir.resolve()), scenario)
+    resolved_anchor = (
+        settings.MONITOR_DEMO_ANCHOR_DATE if anchor_date is None else anchor_date
+    ).strip()
+    key = (str(serving_dir.resolve()), scenario, resolved_anchor)
     with _CONTEXT_LOCK:
         context = _CONTEXTS.get(key)
         if context is None:
-            context = DemoScenarioContext(scenario, serving_dir)
+            context = DemoScenarioContext(scenario, serving_dir, anchor_date=resolved_anchor)
             _CONTEXTS[key] = context
         return context
 
@@ -465,14 +699,7 @@ def merge_batches(
     live_root: str | Path | None = None,
 ) -> list[dict]:
     """Combine test-data batches with live crawled batches per feed (live wins on exact overlap)."""
-    demo_rows = service.batches(
-        feed_id,
-        from_ms=from_ms,
-        to_ms=to_ms,
-        limit=limit,
-        root=ctx.serving_dir,
-        catalog_data=ctx.catalog_data,
-    )
+    demo_rows = ctx.batches(feed_id, from_ms=from_ms, to_ms=to_ms, limit=limit)
     live_rows = service.batches(
         feed_id,
         from_ms=from_ms,
@@ -528,15 +755,13 @@ def merge_outliers(
     live_root: str | Path | None = None,
 ) -> list[dict]:
     """Combine test-data outliers with live crawled outliers (live wins on same feed/feature/slot)."""
-    demo_items = service.outliers(
+    demo_items = ctx.outliers(
         feed_id,
         from_ms=from_ms,
         to_ms=to_ms,
         feature=feature,
         threshold=threshold,
         limit=limit,
-        root=ctx.serving_dir,
-        catalog_data=ctx.catalog_data,
     )
     live_items = service.outliers(
         feed_id,
@@ -629,7 +854,7 @@ def merge_spatial(
     live_root: str | Path | None = None,
 ) -> dict:
     """Return live spatial cells when available, keeping test-data cells and merging gages."""
-    demo_sp = service.spatial(at_ms=at_ms, root=ctx.serving_dir)
+    demo_sp = ctx.spatial(at_ms=at_ms)
     live_sp = service.spatial(at_ms=at_ms, root=live_root)
     use_live_cells = bool(live_sp.get("cells"))
     if use_live_cells and at_ms is not None:
@@ -657,7 +882,7 @@ def merge_usdm_history(
     live_root: str | Path | None = None,
 ) -> list[dict]:
     """Merge USDM history while keeping ``levels`` vector length consistent for dashboard charts."""
-    demo_hist = service.usdm_history(root=ctx.serving_dir)
+    demo_hist = ctx.usdm_history()
     live_hist = service.usdm_history(root=live_root)
     if not live_hist:
         series = demo_hist
@@ -683,7 +908,7 @@ def merge_outlook(
     live_root: str | Path | None = None,
 ) -> dict:
     """Combine regional outlook series from test-data and live serving."""
-    demo_out = service.outlook(region_id, root=ctx.serving_dir)
+    demo_out = ctx.outlook(region_id)
     live_out = service.outlook(region_id, root=live_root)
 
     def _merge_points(first: list[dict], second: list[dict]) -> list[dict]:

@@ -59,6 +59,7 @@ services:
       MONITOR_DEMO_DIR: ${MONITOR_DEMO_DIR:-/app/test-data/artifacts/isolated}
       MONITOR_DEMO_FALLBACK: ${MONITOR_DEMO_FALLBACK:-OUTLIER}
       MONITOR_DEMO_MODE: ${MONITOR_DEMO_MODE:-merge}
+      MONITOR_DEMO_ANCHOR_DATE: ${MONITOR_DEMO_ANCHOR_DATE:-2020-03-31}
     volumes:
       - bronze:/storage/data_lake
       - serving:/storage/data_lake/serving
