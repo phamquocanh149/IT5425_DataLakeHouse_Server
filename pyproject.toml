@@ -37,11 +37,12 @@ gis = [
 ]
 # Gold -> warehouse merge (datamart): pandas/pyarrow only, no GIS stack.
 datamart = ["pandas==3.0.6", "pyarrow==25.0.1"]
-# Drought Random Forest training/inference (worker & CLI only; lean API reads serving Parquet).
+# Drought Random Forest inference (worker & CLI only; lean API reads serving Parquet).
+# Pinned to scikit-learn==1.6.1 to match model_checkpoint.joblib.
 ml = [
     "pandas==3.0.6",
     "pyarrow==25.0.1",
-    "scikit-learn==1.7.0",
+    "scikit-learn==1.6.1",
     "scipy==1.16.0",
     "joblib==1.5.1",
     "threadpoolctl==3.6.0",
@@ -57,9 +58,7 @@ climate-usdm-worker = "climate_platform.cli:usdm_worker"
 climate-medallion-publish = "climate_platform.cli:medallion_publish"
 # Merge the four Gold products into the weekly warehouse (CSV/Parquet + manifest).
 climate-datamart-build = "climate_platform.cli:datamart_build"
-# Train & evaluate the 1-week-ahead drought Random Forest model from the 4-source warehouse.
-climate-drought-train = "climate_platform.cli:drought_train"
-# Run batch t+1 drought inference and publish into the versioned serving layer.
+# Run batch t+7d drought inference from a pre-trained checkpoint into the serving layer.
 climate-drought-predict = "climate_platform.cli:drought_predict"
 # Offline USDM replay into Bronze/Silver/Gold.
 climate-usdm-replay = "climate_platform.cli:usdm_replay"
@@ -97,7 +96,8 @@ norecursedirs = [
     "warehouse",
     "metadata",
     "test-data",
-    "drive-download-20261202T194834Z-1-001",
+    "models",
+    "drive-download-*",
 ]
 
 [tool.ruff]
@@ -111,7 +111,8 @@ extend-exclude = [
     "metadata",
     "warehouse",
     "test-data",
-    "drive-download-20261202T194834Z-1-001",
+    "models",
+    "drive-download-*",
     "src/climate_platform/datasets/usdm/resources",
     "src/climate_platform/datasets/usdm/science.py",
 ]

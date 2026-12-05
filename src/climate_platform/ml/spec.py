@@ -1,7 +1,6 @@
-"""Canonical contract for the 130-feature Random Forest drought prediction model.
+"""Canonical contract for the 130-feature Random Forest drought prediction checkpoint.
 
-Matches the shared feature schema of ``random_forest_usdm_improved.ipynb`` and
-``model_checkpoint.joblib``:
+Matches the shared feature schema of ``model_checkpoint.joblib``:
 - Uses all 42 base numeric columns from the merged weekly warehouse (lon, lat, 12 NLDAS,
   21 USGS, 7 NOAA) — does NOT require USDM ``drought`` labels at inference time.
 - Adds 2 cyclical seasonality features (``season_sin``, ``season_cos``).
@@ -73,7 +72,7 @@ FEATURE_COLUMNS = (
     *MISSING_FLAG_FEATURES,
 )
 
-# Raw warehouse columns required from each of the 4 datasets.
+# Raw warehouse columns required from each dataset.
 RAW_SOURCE_COLUMNS = {
     "nldas": NLDAS_BASE_FEATURES,
     "usgs": USGS_FEATURES,
@@ -109,29 +108,10 @@ SOURCE_FEATURE_GROUPS = {
     for source in ("nldas", "usgs", "noaa", "spatial_temporal")
 }
 
-# Training & chronological evaluation defaults (matching random_forest_usdm_improved.ipynb).
-MIN_TRAIN_WEEKS = 12
-MIN_VAL_WEEKS = 4
-VAL_FRACTION = 0.2
-
-DEFAULT_RF_PARAMS = {
-    "n_estimators": 200,
-    "max_depth": 24,
-    "min_samples_leaf": 5,
-    "max_features": "sqrt",
-    "random_state": 42,
-    "n_jobs": -1,
-}
-
-# Artifact and state file names.
-MODEL_FILENAME = "model.joblib"
+# Pre-trained checkpoint artifact file names.
 CHECKPOINT_FILENAME = "model_checkpoint.joblib"
-METRICS_FILENAME = "metrics.json"
 MODEL_CARD_FILENAME = "model_card.json"
-TRAIN_STATE_FILENAME = "_drought_rf_train_state.json"
-TRAIN_LOCK_FILENAME = ".drought-rf-train.lock"
 FORECAST_LOCK_FILENAME = ".drought-rf-forecast.lock"
-MODELS_S3_ROOT = "models"
 
 
 def label_of(level: int) -> str:

@@ -15,7 +15,7 @@ x-medallion-environment: &medallion-environment
   MEDALLION_S3_SECRET_KEY: ${MEDALLION_S3_SECRET_KEY:?Set MEDALLION_S3_SECRET_KEY}
   MEDALLION_PUBLISH_CACHE_ROOT: /worker-cache
   WAREHOUSE_OUTPUT_DIR: /worker-cache/warehouse
-  ML_MODEL_DIR: /worker-cache/models
+  ML_MODEL_DIR: /models
   USDM_GIS_PYTHON: /usr/local/bin/python
   DAGSTER_HOME: /dagster-home
   HOME: /dagster-home
@@ -58,6 +58,7 @@ services:
       MONITOR_AUTH_REQUIRED: ${MONITOR_AUTH_REQUIRED:-false}
       MONITOR_DEMO_DIR: ${MONITOR_DEMO_DIR:-/app/test-data/artifacts/isolated}
       MONITOR_DEMO_FALLBACK: ${MONITOR_DEMO_FALLBACK:-OUTLIER}
+      MONITOR_DEMO_MODE: ${MONITOR_DEMO_MODE:-merge}
     volumes:
       - bronze:/storage/data_lake
       - serving:/storage/data_lake/serving
@@ -140,6 +141,7 @@ services:
       - medallion-cache:/worker-cache
       - serving:/storage/data_lake/serving
       - dagster-home:/dagster-home
+      - ./models:/models:ro
     command:
       - dagster
       - code-server
@@ -210,6 +212,7 @@ services:
       - medallion-cache:/worker-cache
       - serving:/storage/data_lake/serving
       - dagster-home:/dagster-home
+      - ./models:/models:ro
       - ./deploy/dagster/dagster.yaml:/dagster-home/dagster.yaml:ro
       - ./deploy/dagster/workspace.yaml:/dagster-home/workspace.yaml:ro
     command:

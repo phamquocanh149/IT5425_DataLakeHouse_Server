@@ -1,10 +1,8 @@
-"""Tests for ML reconciler pipelines, CLI entrypoints, versioned serving, and Monitor API."""
+"""Tests for checkpoint-only ML reconciler, CLI entrypoint, versioned serving, and Monitor API."""
 
 from __future__ import annotations
 
-import hashlib
 import json
-from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -13,66 +11,40 @@ from fastapi.testclient import TestClient
 from climate_platform.config import settings
 from climate_platform.ml import cli as ml_cli
 from climate_platform.ml import pipeline as ml_pipeline
+from climate_platform.ml import predict, spec
 from climate_platform.modules.monitor.controller import monitor_router
-from tests.ml.conftest import write_synthetic_grid_reference, write_synthetic_warehouse
+from tests.ml.conftest import (
+    write_synthetic_checkpoint,
+    write_synthetic_grid_reference,
+    write_synthetic_warehouse,
+)
 
 
-class _FakePublishStore:
-    def __init__(self):
-        self.keys: list[str] = []
-
-    def publish(self, path, key, *, content_type="application/octet-stream"):
-        data = Path(path).read_bytes()
-        self.keys.append(key)
-        return {
-            "key": key,
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "size_bytes": len(data),
-            "uploaded": True,
-        }
-
-
-def test_run_train_waiting_complete_and_skipped(tmp_path):
-    model_dir = tmp_path / "models" / "drought_rf"
-    empty_wh = tmp_path / "empty_warehouse"
-
-    waiting = ml_pipeline.run_train(
-        warehouse_path=empty_wh, model_dir=model_dir, log=lambda *_: None
-    )
-    assert waiting["status"] == "WAITING"
-
-    short_wh = write_synthetic_warehouse(tmp_path / "short" / "gold_merged.parquet", num_weeks=6)
-    waiting_short = ml_pipeline.run_train(
-        warehouse_path=short_wh, model_dir=model_dir, min_train_weeks=12, log=lambda *_: None
-    )
-    assert waiting_short["status"] == "WAITING"
-    assert "Not enough labeled weeks" in waiting_short["reason"]
-
+def test_run_forecast_waiting_when_warehouse_or_checkpoint_missing(tmp_path):
+    predict.clear_model_cache()
     wh = write_synthetic_warehouse(tmp_path / "wh" / "gold_merged.parquet", num_weeks=16)
-    store = _FakePublishStore()
-    first = ml_pipeline.run_train(
-        warehouse_path=wh,
-        model_dir=model_dir,
-        store=store,
-        params={"n_estimators": 15, "max_depth": 6, "min_samples_leaf": 1, "n_jobs": 1},
-        log=lambda *_: None,
-    )
-    assert first["status"] == "complete"
-    assert first["published"]["pointer"] == "models/drought_rf/current.json"
-    assert len(store.keys) == 4
+    missing_dir = tmp_path / "missing_models"
 
-    second = ml_pipeline.run_train(
+    waiting_ckpt = ml_pipeline.run_forecast(
         warehouse_path=wh,
-        model_dir=model_dir,
-        store=store,
-        params={"n_estimators": 15, "max_depth": 6, "min_samples_leaf": 1, "n_jobs": 1},
+        model_path=missing_dir,
+        serving_dir=tmp_path / "serving",
         log=lambda *_: None,
     )
-    assert second["status"] == "SKIPPED"
-    assert len(store.keys) == 4
+    assert waiting_ckpt["status"] == "WAITING"
+
+    ckpt = write_synthetic_checkpoint(tmp_path / spec.CHECKPOINT_FILENAME, num_weeks=16)
+    waiting_wh = ml_pipeline.run_forecast(
+        warehouse_path=tmp_path / "missing_wh",
+        model_path=ckpt,
+        serving_dir=tmp_path / "serving",
+        log=lambda *_: None,
+    )
+    assert waiting_wh["status"] == "WAITING"
 
 
 def test_forecast_serving_and_monitor_http_api(tmp_path, monkeypatch):
+    predict.clear_model_cache()
     monkeypatch.setattr(settings, "BASE_DIR", tmp_path)
     monkeypatch.setattr(settings, "LOCAL_DATA_DIR", "data_lake")
     monkeypatch.setattr(settings, "METADATA_DIR", "metadata")
@@ -97,19 +69,12 @@ def test_forecast_serving_and_monitor_http_api(tmp_path, monkeypatch):
     assert pre_model.status_code == 200
     assert pre_model.json()["available"] is False
 
-    # Train and publish batch t+1 forecast into versioned serving tree.
+    # Run batch t+1 forecast from an existing pre-trained checkpoint into versioned serving tree.
     wh = write_synthetic_warehouse(tmp_path / "wh" / "gold_merged.parquet", num_weeks=16)
     model_dir = tmp_path / "models" / "drought_rf"
+    write_synthetic_checkpoint(model_dir / spec.CHECKPOINT_FILENAME, num_weeks=16)
     grid_ref = write_synthetic_grid_reference(tmp_path / "grid" / "reference.parquet")
     serving_dir = settings.serving_path
-
-    train_report = ml_pipeline.run_train(
-        warehouse_path=wh,
-        model_dir=model_dir,
-        params={"n_estimators": 20, "max_depth": 6, "min_samples_leaf": 1, "n_jobs": 1},
-        log=lambda *_: None,
-    )
-    assert train_report["status"] == "complete"
 
     fc_report = ml_pipeline.run_forecast(
         warehouse_path=wh,
@@ -139,7 +104,7 @@ def test_forecast_serving_and_monitor_http_api(tmp_path, monkeypatch):
     assert body["method"] == "serving-cells+rf-t1"
     assert len(body["fc"]) == 1
     assert body["fc"][0]["horizonWeeks"] == 1
-    assert body["fc"][0]["modelId"] == train_report["model_id"]
+    assert body["fc"][0]["modelId"] == "model_checkpoint"
 
     # Dedicated forecast endpoints return full camelCase cell, region, and model payloads.
     cells_resp = client.get("/api/forecast/drought", params={"region": "ENC"})
@@ -164,7 +129,8 @@ def test_forecast_serving_and_monitor_http_api(tmp_path, monkeypatch):
     assert model_resp.status_code == 200
     model_payload = model_resp.json()
     assert model_payload["available"] is True
-    assert model_payload["model"]["required_sources"] == ["nldas", "usgs", "noaa", "usdm"]
+    assert model_payload["model"]["checkpoint_file"] == spec.CHECKPOINT_FILENAME
+    assert model_payload["model"]["inference_sources"] == ["nldas", "usgs", "noaa"]
     assert set(model_payload["model"]["feature_importance_by_source"]) == {
         "nldas",
         "usgs",
@@ -173,35 +139,18 @@ def test_forecast_serving_and_monitor_http_api(tmp_path, monkeypatch):
     }
 
 
-def test_cli_train_and_predict_end_to_end(tmp_path, capsys):
+def test_cli_predict_end_to_end_with_checkpoint(tmp_path, capsys):
+    predict.clear_model_cache()
     wh = write_synthetic_warehouse(tmp_path / "wh" / "gold_merged.parquet", num_weeks=16)
-    model_dir = tmp_path / "models" / "drought_rf"
+    ckpt = write_synthetic_checkpoint(tmp_path / "models" / spec.CHECKPOINT_FILENAME, num_weeks=16)
     serving_dir = tmp_path / "serving"
-
-    rc_train = ml_cli.train_main(
-        [
-            "--warehouse",
-            str(wh),
-            "--output-dir",
-            str(model_dir),
-            "--n-estimators",
-            "15",
-            "--max-depth",
-            "6",
-            "--min-samples-leaf",
-            "1",
-        ]
-    )
-    assert rc_train == 0
-    train_out = json.loads(capsys.readouterr().out)
-    assert train_out["status"] == "complete"
 
     rc_predict = ml_cli.predict_main(
         [
             "--warehouse",
             str(wh),
-            "--model-dir",
-            str(model_dir),
+            "--checkpoint",
+            str(ckpt),
             "--serving-dir",
             str(serving_dir),
         ]
@@ -212,30 +161,27 @@ def test_cli_train_and_predict_end_to_end(tmp_path, capsys):
     assert predict_out["cells"] == 6
 
 
-def test_dagster_ml_assets_and_schedule_wired():
+def test_dagster_ml_forecast_asset_has_no_training_dependency():
     pytest.importorskip("dagster")
     from dagster import AssetKey
 
     from climate_platform.orchestration.definitions import defs
-    from climate_platform.orchestration.ml import DROUGHT_FORECAST_KEY, DROUGHT_MODEL_KEY
+    from climate_platform.orchestration.ml import DROUGHT_FORECAST_KEY
     from climate_platform.orchestration.serving import GRID_KEY
     from climate_platform.orchestration.warehouse import WAREHOUSE_KEY
 
     repo = defs.get_repository_def()
     graph = repo.asset_graph
 
-    model_parents = {
-        key.to_user_string() for key in graph.get(AssetKey(DROUGHT_MODEL_KEY)).parent_keys
-    }
-    assert model_parents == {WAREHOUSE_KEY}
-
     forecast_parents = {
         key.to_user_string() for key in graph.get(AssetKey(DROUGHT_FORECAST_KEY)).parent_keys
     }
-    assert forecast_parents == {DROUGHT_MODEL_KEY, WAREHOUSE_KEY, GRID_KEY}
+    assert forecast_parents == {WAREHOUSE_KEY, GRID_KEY}
 
     selected = {
         key.to_user_string()
-        for key in repo.get_job("ml_drought_all").asset_layer.selected_asset_keys
+        for key in repo.get_job("ml_drought_forecast").asset_layer.selected_asset_keys
     }
-    assert selected == {DROUGHT_MODEL_KEY, DROUGHT_FORECAST_KEY}
+    assert selected == {DROUGHT_FORECAST_KEY}
+    assert not repo.has_job("ml_drought_train")
+    assert not repo.has_job("ml_drought_all")

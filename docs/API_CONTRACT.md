@@ -130,7 +130,7 @@ a Docker volume shared with the Dagster workers); alerts come from the mutable l
 | GET | `/api/regions/{id}/outlook` | last N hourly serving cells + `fc` from `serving/forecast/drought/regions.parquet` when built |
 | GET | `/api/forecast/drought?region=&state=&limit=` | cell-level `t+1` USDM drought Random Forest forecast (`serving/forecast/drought/cells.parquet`) |
 | GET | `/api/forecast/drought/regions` | region-level `t+1` drought forecast summaries (`serving/forecast/drought/regions.parquet`) |
-| GET | `/api/forecast/drought/model` | active 4-source Random Forest model card, chronological metrics & per-source feature importances (`serving/forecast/drought/meta.json`) |
+| GET | `/api/forecast/drought/model` | active pre-trained Random Forest checkpoint metadata, hyperparameters & per-source feature importances (`serving/forecast/drought/meta.json`) |
 | GET | `/api/outliers?feedId=&from=&to=&feature=&threshold=&limit=` | precomputed feature z-scores + `hot_cells` (`OUTLIER` DTOs with `hotCells` + `where`) |
 | GET | `/api/alerts?status=` | `metadata/monitor.sqlite3` |
 | POST | `/api/alerts` | create an alert (ledger) |
@@ -166,11 +166,16 @@ return **404**; invalid alert transitions/payloads return **400**.
 See `docs/BUCKET_LAYOUT_V2.md`. `scripts/process_data/serving/build_serving.py` subcommands:
 `catalog`, `grid`, `hourly-silver`, `usdm`, `nldas-hourly`, `feeds`, `alerts`, `all`.
 
-### Single `/api/*` Path with Optional `OUTLIER` Fallback
+### Single `/api/*` Path with `OUTLIER` Merge / Fallback
 
 The dashboard always talks to the single `/api/*` path. When `MONITOR_DEMO_FALLBACK=OUTLIER` is
 set (default in `compose.yaml`, mounting `test-data/artifacts/isolated` read-only at
-`MONITOR_DEMO_DIR`) and `data_lake/serving` has no crawled Parquet files yet, `/api/*` serves the
-`OUTLIER` dataset through the real `service.py` + `rules.py` detector with an in-memory alert
-store. As soon as real crawled serving Parquet files exist, `/api/*` switches automatically to
-100% live data without changing the dashboard URL.
+`MONITOR_DEMO_DIR`), `/api/*` evaluates the `OUTLIER` fixture through the real `service.py` +
+`rules.py` detector with an in-memory alert store:
+
+- `MONITOR_DEMO_MODE=merge` (default): keeps the `OUTLIER` test-data baseline active even after
+  crawled Parquet files appear in `data_lake/serving`, appending live crawled batches, outliers,
+  alerts, and spatial updates alongside `test-data` (and emitting an SSE `reset` event when new
+  live Parquet files arrive).
+- `MONITOR_DEMO_MODE=fallback`: serves `OUTLIER` only while `data_lake/serving` is empty, then
+  switches to 100% live data once crawled serving Parquet files exist.

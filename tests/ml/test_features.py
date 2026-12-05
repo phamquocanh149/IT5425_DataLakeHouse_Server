@@ -1,4 +1,4 @@
-"""Tests for 4-source validation and strictly causal 130-feature engineering."""
+"""Tests for source validation and strictly causal 130-feature engineering for inference."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def test_validate_four_sources_fails_closed_when_any_source_all_nan(source):
     for col in spec.RAW_SOURCE_COLUMNS[source]:
         df[col] = np.nan
     with pytest.raises(ValueError, match=source):
-        features.validate_four_sources(df, require_drought=True)
+        features.validate_four_sources(df, require_drought=False)
 
 
 def test_build_features_produces_exact_130_columns_without_drought():
@@ -60,10 +60,10 @@ def test_build_features_produces_exact_130_columns_without_drought():
     assert x["percFlow7day_missing"].isin([0.0, 1.0]).all()
 
 
-def test_causal_lags_and_target_respect_exact_7_day_spacing():
+def test_causal_lags_respect_exact_7_day_spacing():
     # Drop week index 5 so week 4 -> week 6 is a 14-day gap.
     df = make_synthetic_warehouse_df(num_weeks=10, drop_week_index=5)
-    feat = features.build_feature_frame(df, require_drought=True)
+    feat = features.build_feature_frame(df, require_drought=False)
 
     cell = feat[feat["grid"] == "M20"].sort_values("week_date").reset_index(drop=True)
     # Row 0 has no prior lag1; row 1 has soilm_lag1 == row 0 soilm.
@@ -74,9 +74,7 @@ def test_causal_lags_and_target_respect_exact_7_day_spacing():
     )
 
     # Across the dropped week (row index 4 is week 4, row index 5 is week 6):
-    # - week 4 must NOT get week 6 as target_drought_t1 (14-day gap != 7 days)
-    # - week 6 must NOT get week 4 as soilm_lag1 (14-day gap != 7 days)
-    assert np.isnan(cell.loc[4, "target_drought_t1"])
+    # week 6 must NOT get week 4 as soilm_lag1 (14-day gap != 7 days).
     assert np.isnan(cell.loc[5, "soilm_lag1"])
     assert np.isnan(cell.loc[5, "soilm_delta1"])
     # Week 6's causal mean4 still averages valid calendar offsets -2, -3, -4 (weeks 4, 3, 2).
@@ -84,12 +82,16 @@ def test_causal_lags_and_target_respect_exact_7_day_spacing():
     assert cell.loc[5, "soilm_mean4"] == pytest.approx(expected_mean4, rel=1e-5)
 
 
-def test_split_supervised_and_latest_separates_latest_week():
+def test_select_issue_slice_picks_latest_or_requested_week():
     df = make_synthetic_warehouse_df(num_weeks=8)
-    feat = features.build_feature_frame(df, require_drought=True)
-    labeled, latest = features.split_supervised_and_latest(feat)
+    feat = features.build_feature_frame(df, require_drought=False)
 
+    latest = features.select_issue_slice(feat)
     assert len(latest) == df["grid"].nunique()
-    assert latest["target_drought_t1"].isna().all()
-    assert labeled["week_date"].max() < latest["week_date"].min()
-    assert len(labeled) == (8 - 1) * df["grid"].nunique()
+    assert latest["week_date"].nunique() == 1
+    assert latest["week_date"].iloc[0] == feat["week_date"].max()
+
+    third_week = sorted(feat["week_date"].unique())[2]
+    chosen = features.select_issue_slice(feat, issue_date=third_week.strftime("%Y-%m-%d"))
+    assert len(chosen) == df["grid"].nunique()
+    assert chosen["week_date"].iloc[0] == third_week

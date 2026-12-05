@@ -70,3 +70,5 @@ dist/
 *.egg-info/
 frontend/
 test-data/
+models/**/*.joblib
+drive-download-*/

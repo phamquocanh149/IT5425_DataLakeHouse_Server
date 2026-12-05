@@ -88,15 +88,8 @@ def datamart_build(argv=None):
     return main(argv)
 
 
-def drought_train(argv=None):
-    """``climate-drought-train``: train the 4-source 1-week-ahead drought Random Forest model."""
-    from climate_platform.ml.cli import train_main
-
-    return train_main(argv)
-
-
 def drought_predict(argv=None):
-    """``climate-drought-predict``: run batch t+1 drought inference into the serving layer."""
+    """``climate-drought-predict``: run batch t+1 drought inference from a pre-trained checkpoint."""
     from climate_platform.ml.cli import predict_main
 
     return predict_main(argv)

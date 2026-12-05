@@ -370,16 +370,392 @@ def has_live_serving_data(root: str | Path | None = None) -> bool:
     return False
 
 
-def fallback_context(
-    *, live_root: str | Path | None = None, demo_dir: str | Path | None = None
-) -> DemoScenarioContext | None:
-    """Return the configured demo fallback context when live serving is empty, else None."""
+def demo_mode() -> str:
+    """Return normalized ``MONITOR_DEMO_MODE`` (``'merge'`` or ``'fallback'``)."""
+    mode = (settings.MONITOR_DEMO_MODE or "merge").strip().lower()
+    return "fallback" if mode == "fallback" else "merge"
+
+
+def configured_context(*, demo_dir: str | Path | None = None) -> DemoScenarioContext | None:
+    """Return the configured ``MONITOR_DEMO_FALLBACK`` context regardless of live data."""
     scenario = (settings.MONITOR_DEMO_FALLBACK or "").strip()
     if not scenario:
-        return None
-    if has_live_serving_data(live_root):
         return None
     try:
         return get_context(scenario, root=demo_dir)
     except (ValueError, FileNotFoundError):
         return None
+
+
+def fallback_context(
+    *, live_root: str | Path | None = None, demo_dir: str | Path | None = None
+) -> DemoScenarioContext | None:
+    """Return the configured demo fallback context when live serving is empty, else None."""
+    if has_live_serving_data(live_root):
+        return None
+    return configured_context(demo_dir=demo_dir)
+
+
+def active_overlay(
+    *, live_root: str | Path | None = None, demo_dir: str | Path | None = None
+) -> tuple[DemoScenarioContext | None, bool]:
+    """Resolve ``(demo_ctx, has_live)`` according to ``MONITOR_DEMO_MODE``.
+
+    - ``merge`` (default): keeps ``demo_ctx`` active even after live serving is populated so
+      crawled batches/outliers/alerts append alongside the test-data scenario.
+    - ``fallback``: drops ``demo_ctx`` as soon as live serving contains crawled Parquet files.
+    """
+    has_live = has_live_serving_data(live_root)
+    ctx = configured_context(demo_dir=demo_dir)
+    if ctx is None:
+        return None, has_live
+    if demo_mode() == "fallback" and has_live:
+        return None, True
+    return ctx, has_live
+
+
+def _feed_has_live_slots(feed_id: str, live_root: str | Path | None = None) -> bool:
+    from climate_platform.serving import paths as serving_paths
+
+    slots_dir = serving_paths.serving_root(live_root) / "feeds" / feed_id / "slots"
+    return slots_dir.is_dir() and any(slots_dir.glob("**/*.parquet"))
+
+
+def merge_catalog(ctx: DemoScenarioContext, *, live_root: str | Path | None = None) -> dict:
+    """Merge live catalog with the test-data scenario catalog.
+
+    Feeds that already have crawled live slots keep live cadence metadata; feeds that have not
+    been crawled yet preserve test-data cadence metadata so their batches plot cleanly.
+    """
+    live_cat = copy.deepcopy(service.catalog(root=live_root))
+    demo_feeds: dict[str, dict] = {}
+    for dataset in ctx.catalog_data.get("datasets", []):
+        for feed in dataset.get("feeds", []):
+            demo_feeds[feed["id"]] = feed
+
+    for dataset in live_cat.get("datasets", []):
+        for feed in dataset.get("feeds", []):
+            demo_feed = demo_feeds.get(feed["id"])
+            if not demo_feed:
+                continue
+            if not _feed_has_live_slots(feed["id"], live_root):
+                for key in ("cadence", "weekday", "atHour", "latencyMin", "slaMin", "unitRows"):
+                    if key in demo_feed:
+                        feed[key] = demo_feed[key]
+            existing_ids = {f["id"] for f in feed.get("features", [])}
+            merged_features = list(feed.get("features", []))
+            for demo_feat in demo_feed.get("features", []):
+                if demo_feat["id"] not in existing_ids:
+                    merged_features.append(copy.deepcopy(demo_feat))
+                    existing_ids.add(demo_feat["id"])
+            feed["features"] = merged_features
+
+    live_cat["demoScenario"] = ctx.scenario
+    live_cat["merged"] = True
+    return live_cat
+
+
+def merge_batches(
+    ctx: DemoScenarioContext,
+    feed_id: str | None = None,
+    *,
+    from_ms: int | None = None,
+    to_ms: int | None = None,
+    limit: int = 2000,
+    live_root: str | Path | None = None,
+) -> list[dict]:
+    """Combine test-data batches with live crawled batches per feed (live wins on exact overlap)."""
+    demo_rows = service.batches(
+        feed_id,
+        from_ms=from_ms,
+        to_ms=to_ms,
+        limit=limit,
+        root=ctx.serving_dir,
+        catalog_data=ctx.catalog_data,
+    )
+    live_rows = service.batches(
+        feed_id,
+        from_ms=from_ms,
+        to_ms=to_ms,
+        limit=limit,
+        root=live_root,
+    )
+    by_feed: dict[str, dict[tuple[int, bool, str], dict]] = {}
+    feed_order: list[str] = []
+
+    def _add(batch: dict, *, replace_slot_key: bool) -> None:
+        fid = str(batch.get("feedId") or "")
+        if fid not in by_feed:
+            by_feed[fid] = {}
+            feed_order.append(fid)
+        bucket = by_feed[fid]
+        slot = int(batch["slot"])
+        dup = bool(batch.get("duplicate"))
+        if replace_slot_key:
+            for existing_key in [k for k in bucket if k[0] == slot and k[1] == dup]:
+                del bucket[existing_key]
+        key = (slot, dup, str(batch.get("id") or ""))
+        bucket[key] = batch
+
+    for row in demo_rows:
+        tagged = dict(row)
+        tagged.setdefault("source", "test-data")
+        _add(tagged, replace_slot_key=False)
+    for row in live_rows:
+        tagged = dict(row)
+        tagged.setdefault("source", "live")
+        _add(tagged, replace_slot_key=True)
+
+    merged: list[dict] = []
+    for fid in feed_order:
+        ordered = sorted(
+            by_feed[fid].values(),
+            key=lambda item: (item["slot"], 1 if item.get("duplicate") else 0),
+        )
+        merged.extend(ordered[-limit:])
+    return merged
+
+
+def merge_outliers(
+    ctx: DemoScenarioContext,
+    feed_id: str | None = None,
+    *,
+    from_ms: int | None = None,
+    to_ms: int | None = None,
+    feature: str | None = None,
+    threshold: float = rules.OUTLIER_Z,
+    limit: int = 2000,
+    live_root: str | Path | None = None,
+) -> list[dict]:
+    """Combine test-data outliers with live crawled outliers (live wins on same feed/feature/slot)."""
+    demo_items = service.outliers(
+        feed_id,
+        from_ms=from_ms,
+        to_ms=to_ms,
+        feature=feature,
+        threshold=threshold,
+        limit=limit,
+        root=ctx.serving_dir,
+        catalog_data=ctx.catalog_data,
+    )
+    live_items = service.outliers(
+        feed_id,
+        from_ms=from_ms,
+        to_ms=to_ms,
+        feature=feature,
+        threshold=threshold,
+        limit=limit,
+        root=live_root,
+    )
+    by_feed: dict[str, dict[tuple[str, int], dict]] = {}
+    feed_order: list[str] = []
+    for item in demo_items + live_items:
+        fid = str(item.get("feedId") or "")
+        if fid not in by_feed:
+            by_feed[fid] = {}
+            feed_order.append(fid)
+        by_feed[fid][(str(item.get("featureId") or ""), int(item["slot"]))] = item
+
+    merged: list[dict] = []
+    for fid in feed_order:
+        ordered = sorted(
+            by_feed[fid].values(),
+            key=lambda item: (item["slot"], abs(item["z"]) if item.get("z") is not None else -1.0),
+        )
+        merged.extend(ordered[-limit:])
+    return merged
+
+
+def merge_status(ctx: DemoScenarioContext, *, live_root: str | Path | None = None) -> dict:
+    """Combine test-data and live status summaries, anchoring ``now`` past the newest slot."""
+    demo_st = ctx.status_payload()
+    live_st = service.status(root=live_root)
+    demo_by_id = {f["feedId"]: f for f in demo_st.get("feeds", [])}
+    live_by_id = {f["feedId"]: f for f in live_st.get("feeds", [])}
+
+    feed_ids: list[str] = []
+    for fid in list(live_by_id) + list(demo_by_id):
+        if fid not in feed_ids:
+            feed_ids.append(fid)
+
+    feeds = []
+    next_slots: dict[str, int | None] = {}
+    latest_candidates: list[int] = []
+    for fid in feed_ids:
+        live_f = live_by_id.get(fid)
+        demo_f = demo_by_id.get(fid)
+        live_batches = int((live_f or {}).get("batches") or 0)
+        demo_batches = int((demo_f or {}).get("batches") or 0)
+        slots = [
+            s
+            for s in ((live_f or {}).get("latestSlot"), (demo_f or {}).get("latestSlot"))
+            if s is not None
+        ]
+        latest = max(slots) if slots else None
+        if latest is not None:
+            latest_candidates.append(latest)
+        base = live_f if (live_f and live_batches > 0) else (demo_f or live_f or {})
+        cadence_sec = int(base.get("cadenceSeconds") or 0)
+        next_slot = (
+            latest + cadence_sec * 1000 if (latest is not None and cadence_sec > 0) else None
+        )
+        next_slots[fid] = next_slot
+        feeds.append(
+            {
+                "feedId": fid,
+                "datasetId": base.get("datasetId"),
+                "cadenceSeconds": cadence_sec,
+                "latestSlot": latest,
+                "nextSlot": next_slot,
+                "batches": live_batches + demo_batches,
+            }
+        )
+
+    now_ms = (max(latest_candidates) + 3_600_000) if latest_candidates else live_st["now"]
+    return {
+        "now": now_ms,
+        "feeds": feeds,
+        "running": live_st.get("running", []),
+        "nextSlot": next_slots,
+        "demoScenario": ctx.scenario,
+        "merged": True,
+    }
+
+
+def merge_spatial(
+    ctx: DemoScenarioContext,
+    *,
+    at_ms: int | None = None,
+    live_root: str | Path | None = None,
+) -> dict:
+    """Return live spatial cells when available, keeping test-data cells and merging gages."""
+    demo_sp = service.spatial(at_ms=at_ms, root=ctx.serving_dir)
+    live_sp = service.spatial(at_ms=at_ms, root=live_root)
+    use_live_cells = bool(live_sp.get("cells"))
+    if use_live_cells and at_ms is not None:
+        live_files = service._cell_files(live_root)
+        if live_files:
+            first_live_ms = service._epoch_ms(live_files[0][0], live_files[0][1])
+            if at_ms < first_live_ms and demo_sp.get("cells"):
+                use_live_cells = False
+    cells = live_sp["cells"] if use_live_cells else demo_sp["cells"]
+    at_val = live_sp["at"] if use_live_cells else demo_sp["at"]
+    gages = live_sp["gages"] or demo_sp["gages"]
+    usdm_slots = [s for s in (live_sp.get("usdmSlot"), demo_sp.get("usdmSlot")) if s is not None]
+    return {
+        "at": at_val,
+        "usdmSlot": max(usdm_slots) if usdm_slots else None,
+        "cells": cells,
+        "gages": gages,
+    }
+
+
+def merge_usdm_history(
+    ctx: DemoScenarioContext,
+    *,
+    weeks: int | None = None,
+    live_root: str | Path | None = None,
+) -> list[dict]:
+    """Merge USDM history while keeping ``levels`` vector length consistent for dashboard charts."""
+    demo_hist = service.usdm_history(root=ctx.serving_dir)
+    live_hist = service.usdm_history(root=live_root)
+    if not live_hist:
+        series = demo_hist
+    elif not demo_hist:
+        series = live_hist
+    elif len(live_hist[-1]["levels"]) == len(demo_hist[-1]["levels"]):
+        by_week = {item["weekDate"]: item for item in demo_hist}
+        for item in live_hist:
+            by_week[item["weekDate"]] = item
+        series = [by_week[w] for w in sorted(by_week)]
+    else:
+        # Different grid resolution between fixture and live serving: align with spatial cells.
+        series = live_hist if service._cell_files(live_root) else demo_hist
+    if weeks:
+        series = series[-int(weeks) :]
+    return series
+
+
+def merge_outlook(
+    ctx: DemoScenarioContext,
+    region_id: str,
+    *,
+    live_root: str | Path | None = None,
+) -> dict:
+    """Combine regional outlook series from test-data and live serving."""
+    demo_out = service.outlook(region_id, root=ctx.serving_dir)
+    live_out = service.outlook(region_id, root=live_root)
+
+    def _merge_points(first: list[dict], second: list[dict]) -> list[dict]:
+        by_t = {item["t"]: item for item in first}
+        for item in second:
+            by_t[item["t"]] = item
+        return [by_t[t] for t in sorted(by_t)][-24:]
+
+    hist = _merge_points(demo_out.get("hist", []), live_out.get("hist", []))
+    usdm = _merge_points(demo_out.get("usdm", []), live_out.get("usdm", []))
+    fc = live_out.get("fc") or demo_out.get("fc") or []
+    at_vals = [v for v in (demo_out.get("at"), live_out.get("at")) if v is not None]
+    return {
+        "regionId": region_id,
+        "at": max(at_vals) if at_vals else None,
+        "cells": live_out.get("cells") or demo_out.get("cells") or 0,
+        "hist": hist,
+        "usdm": usdm,
+        "fc": fc,
+        "method": "serving-cells+rf-t1" if fc else "serving-cells",
+    }
+
+
+def merge_alerts(
+    ctx: DemoScenarioContext,
+    *,
+    status: str | None = None,
+    include_live: bool = False,
+) -> list[dict]:
+    """Return test-data alerts combined with live SQLite alerts (live first, deduplicated)."""
+    from climate_platform.modules.monitor import alerts as alert_store
+
+    ctx.ensure_scanned()
+    demo_rows = ctx.alerts.list_alerts(status=status)
+    live_rows = (
+        alert_store.list_alerts(status=status)
+        if (include_live or alert_store.db_path().exists())
+        else []
+    )
+    seen: set[str] = set()
+    combined: list[dict] = []
+    for row in live_rows:
+        aid = str(row.get("id") or "")
+        if aid in seen:
+            continue
+        seen.add(aid)
+        tagged = dict(row)
+        tagged.setdefault("source", "live")
+        combined.append(tagged)
+    for row in demo_rows:
+        aid = str(row.get("id") or "")
+        if aid in seen:
+            continue
+        seen.add(aid)
+        tagged = dict(row)
+        tagged.setdefault("source", "test-data")
+        combined.append(tagged)
+    return combined
+
+
+def live_serving_signature(root: str | Path | None = None) -> tuple[tuple[str, int, int], ...]:
+    """Lightweight fingerprint of live serving Parquet files for SSE auto-refresh."""
+    from climate_platform.serving import paths as serving_paths
+
+    base = serving_paths.serving_root(root)
+    if not base.is_dir():
+        return ()
+    entries: list[tuple[str, int, int]] = []
+    for path in sorted(base.rglob("*.parquet")):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        entries.append((str(path.relative_to(base)), st.st_mtime_ns, st.st_size))
+    return tuple(entries)

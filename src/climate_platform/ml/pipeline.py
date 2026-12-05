@@ -1,20 +1,17 @@
-"""Reconciler runners for drought Random Forest training and batch serving forecast.
+"""Reconciler runner for batch drought Random Forest forecasting from a pre-trained checkpoint.
 
-Kept free of Dagster imports so both the Dagster assets (``orchestration/ml.py``) and the
-console CLIs (``ml/cli.py``) share one idempotent, lock-protected implementation.
+Kept free of Dagster imports so both the Dagster asset (``orchestration/ml.py``) and the
+console CLI (``ml/cli.py``) share one idempotent, lock-protected inference implementation.
 """
 
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
 from pathlib import Path
 
 from climate_platform.config import settings
 from climate_platform.datamart.paths import build_output_dir
-from climate_platform.medallion.io import read_json, write_json_atomic
-from climate_platform.medallion.lock import exclusive_run
-from climate_platform.ml import features, predict, publish, spec, train
+from climate_platform.ml import features, predict, spec
 from climate_platform.serving import forecast as serving_forecast
 from climate_platform.serving import paths as serving_paths
 from climate_platform.serving import trigger as serving_trigger
@@ -22,126 +19,25 @@ from climate_platform.serving import trigger as serving_trigger
 FORECAST_SERVING_KEY = "forecast_drought"
 
 
-def default_model_dir() -> Path:
-    """Resolve the local working directory for trained drought RF artifacts."""
-    configured = os.environ.get("ML_MODEL_DIR")
-    if configured:
-        return Path(configured) / spec.MODEL_NAME
-    return settings.scratch_path / "models" / spec.MODEL_NAME
+def default_checkpoint_path() -> Path:
+    """Resolve the default pre-trained checkpoint file or directory.
+
+    Precedence:
+    1. ``ML_CHECKPOINT_PATH`` (direct file or directory containing ``model_checkpoint.joblib``)
+    2. ``ML_MODEL_DIR`` / ``drought_rf``
+    3. ``<BASE_DIR>/models/drought_rf``
+    """
+    direct = os.environ.get("ML_CHECKPOINT_PATH")
+    if direct:
+        return Path(direct)
+    configured_dir = os.environ.get("ML_MODEL_DIR")
+    if configured_dir:
+        return Path(configured_dir) / spec.MODEL_NAME
+    return settings.BASE_DIR / "models" / spec.MODEL_NAME
 
 
 def default_warehouse_dir() -> Path:
     return build_output_dir()
-
-
-def _state_path(model_dir: Path) -> Path:
-    return model_dir / spec.TRAIN_STATE_FILENAME
-
-
-def _read_state(model_dir: Path) -> dict:
-    try:
-        return read_json(_state_path(model_dir))
-    except (OSError, ValueError):
-        return {}
-
-
-def _bundle_complete(model_dir: Path) -> bool:
-    return all(
-        (model_dir / name).is_file()
-        for name in (spec.MODEL_FILENAME, spec.METRICS_FILENAME, spec.MODEL_CARD_FILENAME)
-    )
-
-
-def _skip_if_trained(state: dict, fingerprint: str, *, require_published: bool) -> bool:
-    if state.get("fingerprint") != fingerprint:
-        return False
-    return bool(state.get("published")) if require_published else True
-
-
-def run_train(
-    *,
-    warehouse_path: str | Path | None = None,
-    model_dir: str | Path | None = None,
-    force: bool = False,
-    store=None,
-    params: dict | None = None,
-    min_train_weeks: int = spec.MIN_TRAIN_WEEKS,
-    min_val_weeks: int = spec.MIN_VAL_WEEKS,
-    val_fraction: float = spec.VAL_FRACTION,
-    refit_full: bool = True,
-    log=print,
-) -> dict:
-    """Train the 4-source drought RF when the warehouse changed and publish to ``store``."""
-    target_dir = Path(model_dir) if model_dir else default_model_dir()
-    source_root = Path(warehouse_path) if warehouse_path else default_warehouse_dir()
-    try:
-        resolved_warehouse = features.resolve_warehouse_file(source_root)
-    except FileNotFoundError as exc:
-        log(f"[ml-train] waiting: {exc}")
-        return {"status": "WAITING", "reason": str(exc)}
-
-    fingerprint = serving_trigger.fingerprint(resolved_warehouse)
-    require_published = store is not None
-    if (
-        not force
-        and _skip_if_trained(
-            _read_state(target_dir), fingerprint, require_published=require_published
-        )
-        and _bundle_complete(target_dir)
-    ):
-        log(f"[ml-train] warehouse unchanged ({fingerprint[:12]}); skip")
-        return {"status": "SKIPPED", "fingerprint": fingerprint, "reason": "unchanged warehouse"}
-
-    try:
-        with exclusive_run(target_dir / spec.TRAIN_LOCK_FILENAME):
-            state = _read_state(target_dir)
-            if (
-                not force
-                and _skip_if_trained(state, fingerprint, require_published=require_published)
-                and _bundle_complete(target_dir)
-            ):
-                log(f"[ml-train] warehouse unchanged ({fingerprint[:12]}); skip")
-                return {"status": "SKIPPED", "fingerprint": fingerprint}
-            report = train.train_and_save(
-                resolved_warehouse,
-                target_dir,
-                warehouse_fingerprint=fingerprint,
-                params=params,
-                min_train_weeks=min_train_weeks,
-                min_val_weeks=min_val_weeks,
-                val_fraction=val_fraction,
-                refit_full=refit_full,
-                log=log,
-            )
-    except BlockingIOError:
-        log("[ml-train] another training run holds the lock; skip")
-        return {"status": "BUSY", "fingerprint": fingerprint, "reason": "train lock held"}
-    except ValueError as exc:
-        log(f"[ml-train] waiting: {exc}")
-        return {"status": "WAITING", "fingerprint": fingerprint, "reason": str(exc)}
-
-    published = publish.publish_model(target_dir, store, log=log) if store is not None else None
-    write_json_atomic(
-        _state_path(target_dir),
-        {
-            "fingerprint": fingerprint,
-            "model_id": report["model_id"],
-            "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "metrics_summary": report["model_card"]["metrics_summary"],
-            "feature_importance_by_source": report["model_card"]["feature_importance_by_source"],
-            "published": published,
-        },
-    )
-    return {
-        "status": "complete",
-        "fingerprint": fingerprint,
-        "model_id": report["model_id"],
-        "split": report["split"],
-        "metrics_summary": report["model_card"]["metrics_summary"],
-        "feature_importance_by_source": report["model_card"]["feature_importance_by_source"],
-        "outputs": report["outputs"],
-        "published": published,
-    }
 
 
 def run_forecast(
@@ -150,14 +46,15 @@ def run_forecast(
     model_path: str | Path | None = None,
     serving_dir: str | Path | None = None,
     grid_reference_path: str | Path | None = None,
+    issue_date: str | None = None,
     force: bool = False,
     build_id: str | None = None,
     keep: int | None = None,
     log=print,
 ) -> dict:
-    """Run batch t+1 drought inference and publish into the versioned serving tree."""
+    """Run batch t+1 drought inference from a pre-trained checkpoint into versioned serving."""
     source_root = Path(warehouse_path) if warehouse_path else default_warehouse_dir()
-    model_source = Path(model_path) if model_path else default_model_dir()
+    model_source = Path(model_path) if model_path else default_checkpoint_path()
 
     try:
         resolved_warehouse = features.resolve_warehouse_file(source_root)
@@ -187,6 +84,7 @@ def run_forecast(
             resolved_warehouse,
             model_source,
             grid_reference_path=grid_ref,
+            issue_date=issue_date,
         )
         written = serving_forecast.write_drought_forecast(version_dir, cells_df, regions_df, meta)
         summary_holder.update(
@@ -199,7 +97,7 @@ def run_forecast(
         )
         log(
             f"[ml-forecast] wrote {meta['cells']} cells / {meta['regions']} regions for "
-            f"target_week={meta['target_week']} (model={meta['model_id']})"
+            f"target_week={meta['target_week']} (checkpoint={meta['model_id']})"
         )
         return written
 
@@ -209,7 +107,7 @@ def run_forecast(
             _builder,
             fingerprint_paths=tuple(fp_inputs),
             serving_dir=serving_dir,
-            force=force,
+            force=force or issue_date is not None,
             build_id=build_id,
             keep=keep,
             log=log,
