@@ -7,6 +7,7 @@
 !requirements-nldas.txt
 !requirements-dagster.txt
 !requirements-datamart.txt
+!requirements-ml.txt
 !src/
 !src/**/*.py
 !src/**/*.json

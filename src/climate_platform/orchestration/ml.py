@@ -6,10 +6,8 @@ table):
 1. ``drought_rf_model``: trains & chronologically evaluates the 6-class Random Forest model when
    the warehouse fingerprint changes, and publishes the versioned bundle to ``climate-warehouse``.
 2. ``drought_rf_forecast``: scores the latest warehouse week for ``t+1`` and writes cell/region
-   forecasts into the versioned serving tree (atomic ``current`` swap) for the lean API.
+    forecasts into the versioned serving tree (atomic ``current`` swap) for the lean API.
 """
-
-from __future__ import annotations
 
 from dagster import (
     AssetExecutionContext,
