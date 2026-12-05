@@ -114,3 +114,60 @@ def write_synthetic_grid_reference(path: Path) -> Path:
     )
     frame.to_parquet(path, index=False)
     return path
+
+
+def write_synthetic_checkpoint(
+    path: Path,
+    *,
+    num_weeks: int = 16,
+    allowed_levels: tuple[int, ...] = (0, 1, 2, 3, 4),
+    sklearn_version: str | None = None,
+    seed: int = 42,
+) -> Path:
+    """Create a tiny test ``model_checkpoint.joblib`` matching the real checkpoint dict schema."""
+    import joblib
+    import sklearn
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.impute import SimpleImputer
+    from sklearn.pipeline import Pipeline
+
+    from climate_platform.ml import features
+
+    df = make_synthetic_warehouse_df(num_weeks=num_weeks, allowed_levels=allowed_levels, seed=seed)
+    feat_df = features.build_feature_frame(df, require_drought=True)
+    x = feat_df[list(ml_spec.FEATURE_COLUMNS)]
+    y = feat_df["drought_level"].to_numpy(dtype=int)
+
+    pipe = Pipeline(
+        [
+            (
+                "imputer",
+                SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
+            ),
+            (
+                "classifier",
+                RandomForestClassifier(
+                    n_estimators=15,
+                    max_depth=6,
+                    min_samples_leaf=1,
+                    random_state=seed,
+                    n_jobs=1,
+                ),
+            ),
+        ]
+    )
+    pipe.fit(x, y)
+
+    checkpoint = {
+        "features": list(ml_spec.FEATURE_COLUMNS),
+        "labels": list(ml_spec.LEVEL_LABELS),
+        "forecast_days": ml_spec.FORECAST_DAYS,
+        "train_target_end": feat_df["week_date"].max().strftime("%Y-%m-%d"),
+        "history_columns": list(ml_spec.HISTORY_COLUMNS),
+        "rolling_weeks": list(ml_spec.ROLLING_WEEKS),
+        "sklearn_version": sklearn_version or sklearn.__version__,
+        "pipeline": pipe,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(checkpoint, path, compress=3)
+    return path

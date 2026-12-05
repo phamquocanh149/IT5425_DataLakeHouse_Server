@@ -69,3 +69,5 @@ build/
 dist/
 *.egg-info/
 frontend/
+models/**/*.joblib
+drive-download-*/

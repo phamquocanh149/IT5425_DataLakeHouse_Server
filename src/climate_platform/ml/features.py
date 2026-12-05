@@ -1,9 +1,8 @@
-"""Strictly causal 130-feature engineering shared by training, inference, and notebooks.
+"""Strictly causal 130-feature engineering for drought Random Forest inference.
 
 One job: load weekly warehouse data (Parquet or CSV, including ``USDMDataAvg_*.csv``), verify
-required source columns, build the exact 130 ``float32`` features matching
-``random_forest_usdm_improved.ipynb`` without reading ``drought``, and align the 7-day-ahead
-USDM target when training.
+required climate/hydrology source columns, build the exact 130 ``float32`` features matching
+``model_checkpoint.joblib`` without reading ``drought``, and select the requested issue week.
 """
 
 from __future__ import annotations
@@ -61,7 +60,7 @@ def _parse_week_dates(series):
     return pd.to_datetime(text, errors="raise")
 
 
-def load_warehouse(path: str | Path, *, require_drought: bool = True):
+def load_warehouse(path: str | Path, *, require_drought: bool = False):
     """Read a merged weekly warehouse file (Parquet or CSV) into a normalized DataFrame."""
     pd = _pandas()
     resolved = resolve_warehouse_file(path)
@@ -105,12 +104,11 @@ def load_warehouse(path: str | Path, *, require_drought: bool = True):
     return frame
 
 
-def validate_four_sources(frame, *, require_drought: bool = True) -> dict[str, dict]:
+def validate_four_sources(frame, *, require_drought: bool = False) -> dict[str, dict]:
     """Fail closed unless required Gold datasets are present and non-empty.
 
-    Training requires all four sources (``nldas``, ``usgs``, ``noaa``, ``usdm``).
     Inference requires the three climate/hydrology sources (``nldas``, ``usgs``, ``noaa``)
-    and never requires ``drought`` labels.
+    and never requires ``drought`` labels unless ``require_drought=True`` is requested.
     """
     pd = _pandas()
     sources = spec.REQUIRED_SOURCES if require_drought else spec.INFERENCE_SOURCES
@@ -169,9 +167,8 @@ def _is_contiguous_weekly(work) -> bool:
 def build_features(frame, *, strict_weekly_gaps: bool = False):
     """Build the exact 130 ``float32`` feature DataFrame without reading ``drought``.
 
-    Shared by both ``random_forest_usdm_improved.ipynb`` and the server inference/training
-    pipeline. Input ``frame`` must contain ``grid``, ``time`` (or ``week_date``), and all
-    42 ``BASE_NUMERIC_COLUMNS``; ``drought`` is ignored.
+    Input ``frame`` must contain ``grid``, ``time`` (or ``week_date``), and all 42
+    ``BASE_NUMERIC_COLUMNS``; ``drought`` is ignored.
     """
     pd = _pandas()
     np = _numpy()
@@ -205,7 +202,7 @@ def build_features(frame, *, strict_weekly_gaps: bool = False):
 
     hist_cols = list(spec.HISTORY_COLUMNS)
     if contiguous:
-        # Fast vectorized path matching notebook cell 3 identically on contiguous 7-day series.
+        # Fast vectorized path identical to the training notebook on contiguous 7-day series.
         for column in hist_cols:
             grouped = x[column].groupby(work["grid"], sort=False)
             lag1 = grouped.shift(1)
@@ -243,8 +240,8 @@ def build_features(frame, *, strict_weekly_gaps: bool = False):
     return result[list(spec.FEATURE_COLUMNS)]
 
 
-def build_feature_frame(frame, *, require_drought: bool = True):
-    """Build sorted metadata + 130 causal features + exact 7-day target ``target_drought_t1``."""
+def build_feature_frame(frame, *, require_drought: bool = False):
+    """Build sorted metadata + 130 causal inference features + ``target_week`` (+7 days)."""
     pd = _pandas()
 
     validate_four_sources(frame, require_drought=require_drought)
@@ -271,16 +268,6 @@ def build_feature_frame(frame, *, require_drought: bool = True):
     out = work[meta_cols].copy()
     out["target_week"] = out["week_date"] + pd.Timedelta(days=spec.FORECAST_DAYS)
 
-    if "drought_level" in out.columns and out["drought_level"].notna().any():
-        target_lookup = _calendar_offset_matrix(
-            out[["grid", "week_date", "drought_level"]], ["drought_level"], spec.HORIZON_WEEKS
-        )
-        out["target_drought_t1"] = pd.Series(
-            target_lookup["drought_level"].to_numpy(dtype="float64"), index=out.index
-        )
-    else:
-        out["target_drought_t1"] = float("nan")
-
     # Attach all 130 features without duplicating lon/lat.
     extra_features = [c for c in spec.FEATURE_COLUMNS if c not in ("lon", "lat")]
     out["lon"] = feature_matrix["lon"]
@@ -288,15 +275,11 @@ def build_feature_frame(frame, *, require_drought: bool = True):
     return pd.concat([out, feature_matrix[extra_features]], axis=1)
 
 
-def split_supervised_and_latest(feature_df, *, issue_date=None):
-    """Split engineered rows into labeled training rows and the target inference slice."""
+def select_issue_slice(feature_df, *, issue_date=None):
+    """Select the target inference week (requested ``issue_date`` or latest) sorted by grid."""
     pd = _pandas()
     if feature_df.empty:
         raise ValueError("Feature frame is empty")
-
-    labeled = feature_df[feature_df["target_drought_t1"].notna()].copy()
-    if not labeled.empty:
-        labeled["target_drought_t1"] = labeled["target_drought_t1"].astype("int64")
 
     if issue_date is not None:
         target_ts = pd.Timestamp(issue_date)
@@ -307,5 +290,4 @@ def split_supervised_and_latest(feature_df, *, issue_date=None):
         latest_week = feature_df["week_date"].max()
         latest = feature_df[feature_df["week_date"] == latest_week].copy()
 
-    latest = latest.sort_values("grid", kind="mergesort").reset_index(drop=True)
-    return labeled, latest
+    return latest.sort_values("grid", kind="mergesort").reset_index(drop=True)

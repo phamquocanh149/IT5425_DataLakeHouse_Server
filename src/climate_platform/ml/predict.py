@@ -1,9 +1,9 @@
-"""Batch 1-week-ahead (t+7 days) drought inference from the trained Random Forest checkpoint.
+"""Batch 1-week-ahead (t+7 days) drought inference from an existing Random Forest checkpoint.
 
-One job: load either a server-trained ``model.joblib`` bundle or a notebook
-``model_checkpoint.joblib`` dict, build the exact 130 causal features without requiring USDM
-``drought`` labels, score the requested (or latest) issue week via ``pipeline.predict_proba()``,
-and produce cell-level + NOAA-region summaries for the versioned serving layer.
+One job: load a pre-trained ``model_checkpoint.joblib`` bundle (cached once per process),
+build the exact 130 causal features without requiring USDM ``drought`` labels, score the
+requested (or latest) issue week in a single ``predict_proba()`` pass, and produce
+cell-level + NOAA-region summaries for the versioned serving layer.
 """
 
 from __future__ import annotations
@@ -11,9 +11,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
-from climate_platform.medallion.io import read_json
+from climate_platform.medallion.io import file_hash, read_json
 from climate_platform.ml import features, spec
 from climate_platform.serving.grid import nearest_region
+
+# Process-level checkpoint cache keyed by ``(resolved_path, mtime_ns, size_bytes)``.
+_MODEL_CACHE: dict[tuple[str, int, int], tuple[object, dict]] = {}
 
 
 def _joblib_and_sklearn():
@@ -22,35 +25,115 @@ def _joblib_and_sklearn():
         import sklearn
     except ModuleNotFoundError as exc:
         raise RuntimeError(
-            "Loading the drought Random Forest model requires joblib and scikit-learn; "
+            "Loading the drought Random Forest checkpoint requires joblib and scikit-learn; "
             "install requirements-ml.txt or the project's 'ml' extra"
         ) from exc
     return joblib, sklearn
 
 
+def clear_model_cache() -> None:
+    """Clear the process-level checkpoint cache (mainly for tests)."""
+    _MODEL_CACHE.clear()
+
+
 def resolve_model_paths(model_path: str | Path) -> tuple[Path, Path | None]:
-    """Resolve a model directory (``model.joblib`` or ``model_checkpoint.joblib``) or file."""
+    """Resolve a checkpoint directory (containing ``model_checkpoint.joblib``) or file path."""
     target = Path(model_path)
     if target.is_dir():
-        for candidate_name in (spec.MODEL_FILENAME, spec.CHECKPOINT_FILENAME):
-            model_file = target / candidate_name
-            if model_file.is_file():
-                card_file = target / spec.MODEL_CARD_FILENAME
-                return model_file, card_file if card_file.is_file() else None
-        raise FileNotFoundError(
-            f"No {spec.MODEL_FILENAME} or {spec.CHECKPOINT_FILENAME} found in {target}"
-        )
+        model_file = target / spec.CHECKPOINT_FILENAME
+        if model_file.is_file():
+            card_file = target / spec.MODEL_CARD_FILENAME
+            return model_file, card_file if card_file.is_file() else None
+        raise FileNotFoundError(f"No {spec.CHECKPOINT_FILENAME} found in {target}")
     if not target.is_file():
-        raise FileNotFoundError(f"Model artifact not found: {target}")
+        raise FileNotFoundError(f"Checkpoint artifact not found: {target}")
     sibling_card = target.parent / spec.MODEL_CARD_FILENAME
     return target, sibling_card if sibling_card.is_file() else None
 
 
+def _classifier_step(estimator):
+    if hasattr(estimator, "named_steps"):
+        return estimator.named_steps.get("classifier") or estimator.named_steps.get("rf")
+    return estimator
+
+
+def _extract_feature_importances(
+    estimator, *, feature_columns=spec.FEATURE_COLUMNS, top_k: int = 15
+) -> dict | None:
+    """Extract per-source and top-K feature importances from a fitted RF pipeline."""
+    rf = _classifier_step(estimator)
+    raw = getattr(rf, "feature_importances_", None)
+    if raw is None:
+        return None
+    raw_importances = [float(value) for value in raw]
+    n_base = len(feature_columns)
+    if len(raw_importances) < n_base:
+        return None
+
+    totals = {name: raw_importances[idx] for idx, name in enumerate(feature_columns)}
+    if len(raw_importances) > n_base and hasattr(estimator, "named_steps"):
+        imputer = estimator.named_steps.get("imputer")
+        indicator = getattr(imputer, "indicator_", None)
+        indicator_indices = getattr(indicator, "features_", ()) if indicator is not None else ()
+        extra_scores = raw_importances[n_base:]
+        for col_idx, score in zip(indicator_indices, extra_scores):
+            if 0 <= int(col_idx) < n_base:
+                totals[feature_columns[int(col_idx)]] += score
+
+    ranked = sorted(
+        (
+            {
+                "feature": name,
+                "source": spec.FEATURE_TO_SOURCE.get(name, "spatial_temporal"),
+                "importance": round(score, 6),
+            }
+            for name, score in totals.items()
+        ),
+        key=lambda item: item["importance"],
+        reverse=True,
+    )
+    by_source = {source: 0.0 for source in spec.SOURCE_FEATURE_GROUPS}
+    for name, score in totals.items():
+        source = spec.FEATURE_TO_SOURCE.get(name, "spatial_temporal")
+        by_source[source] = by_source.get(source, 0.0) + score
+    by_source = {source: round(value, 6) for source, value in by_source.items()}
+    return {
+        "top_feature_importances": ranked[:top_k],
+        "feature_importance_by_source": by_source,
+    }
+
+
+def _extract_hyperparameters(estimator) -> dict | None:
+    rf = _classifier_step(estimator)
+    get_params = getattr(rf, "get_params", None)
+    if not callable(get_params):
+        return None
+    params = get_params()
+    keys = (
+        "n_estimators",
+        "max_depth",
+        "min_samples_leaf",
+        "min_samples_split",
+        "max_features",
+        "class_weight",
+        "random_state",
+    )
+    return {k: params[k] for k in keys if k in params}
+
+
 def load_model_bundle(model_path: str | Path) -> tuple[object, dict]:
-    """Load the serialized Pipeline (from unified checkpoint dict or bare pipeline) and metadata."""
+    """Load the pre-trained Pipeline and metadata from ``model_checkpoint.joblib`` (cached)."""
     joblib, sklearn = _joblib_and_sklearn()
     model_file, card_file = resolve_model_paths(model_path)
-    loaded = joblib.load(model_file)
+    resolved = model_file.resolve()
+    stat = resolved.stat()
+    cache_key = (str(resolved), stat.st_mtime_ns, stat.st_size)
+    cached = _MODEL_CACHE.get(cache_key)
+    if cached is not None:
+        estimator, cached_card = cached
+        return estimator, dict(cached_card)
+
+    loaded = joblib.load(resolved)
 
     checkpoint_meta: dict = {}
     if isinstance(loaded, dict) and "pipeline" in loaded:
@@ -65,7 +148,7 @@ def load_model_bundle(model_path: str | Path) -> tuple[object, dict]:
         card = {
             "model_name": spec.MODEL_NAME,
             "model_id": str(checkpoint_meta.get("model_id") or model_file.stem),
-            "algorithm": "RandomForestClassifier",
+            "algorithm": type(_classifier_step(estimator)).__name__,
             "horizon_weeks": spec.HORIZON_WEEKS,
             "forecast_days": int(checkpoint_meta.get("forecast_days") or spec.FORECAST_DAYS),
             "required_sources": list(spec.REQUIRED_SOURCES),
@@ -83,10 +166,20 @@ def load_model_bundle(model_path: str | Path) -> tuple[object, dict]:
     missing_features = [col for col in expected_features if col not in spec.FEATURE_COLUMNS]
     if missing_features:
         raise ValueError(
-            f"Model expects unsupported features not in 130-feature contract: "
+            f"Checkpoint expects unsupported features not in 130-feature contract: "
             f"{missing_features[:5]}"
         )
     card["feature_columns"] = expected_features
+    card["checkpoint_file"] = model_file.name
+    card["checkpoint_sha256"] = file_hash(resolved)
+
+    if not card.get("feature_importance_by_source") or not card.get("top_feature_importances"):
+        imp = _extract_feature_importances(estimator, feature_columns=expected_features)
+        if imp is not None:
+            card.setdefault("feature_importance_by_source", imp["feature_importance_by_source"])
+            card.setdefault("top_feature_importances", imp["top_feature_importances"])
+    if not card.get("hyperparameters"):
+        card["hyperparameters"] = _extract_hyperparameters(estimator)
 
     trained_sk = checkpoint_meta.get("sklearn_version") or (
         (card.get("runtime_versions") or {}).get("scikit_learn") or card.get("sklearn_version")
@@ -96,13 +189,15 @@ def load_model_bundle(model_path: str | Path) -> tuple[object, dict]:
             "trained_with": str(trained_sk),
             "loaded_with": sklearn.__version__,
         }
+
+    _MODEL_CACHE[cache_key] = (estimator, dict(card))
     return estimator, card
 
 
 def _classifier_classes(estimator):
     classes = getattr(estimator, "classes_", None)
-    if classes is None and hasattr(estimator, "named_steps"):
-        step = estimator.named_steps.get("classifier") or estimator.named_steps.get("rf")
+    if classes is None:
+        step = _classifier_step(estimator)
         classes = getattr(step, "classes_", None)
     if classes is None:
         raise ValueError("Loaded estimator does not expose classes_")
@@ -209,7 +304,7 @@ def _score_frame(raw_df, estimator, card: dict, *, grid_reference_path=None, iss
 
     source_coverage = features.validate_four_sources(raw_df, require_drought=False)
     feature_df = features.build_feature_frame(raw_df, require_drought=False)
-    _labeled, latest_df = features.split_supervised_and_latest(feature_df, issue_date=issue_date)
+    latest_df = features.select_issue_slice(feature_df, issue_date=issue_date)
 
     as_of_ts = latest_df["week_date"].iloc[0]
     history_weeks_available = int((feature_df["week_date"].unique() < as_of_ts).sum())
@@ -217,8 +312,9 @@ def _score_frame(raw_df, estimator, card: dict, *, grid_reference_path=None, iss
 
     feature_order = list(card["feature_columns"])
     x_latest = latest_df[feature_order]
+    # Single pass through the imputer + forest; argmax on aligned probabilities matches predict().
     probs = _aligned_probabilities(estimator, x_latest)
-    pred_levels = estimator.predict(x_latest).astype(int)
+    pred_levels = np.argmax(probs, axis=1).astype(int)
     weights = np.arange(spec.NUM_CLASSES, dtype="float64")
     expected_levels = probs @ weights
     confidences = probs.max(axis=1)
@@ -265,6 +361,8 @@ def _score_frame(raw_df, estimator, card: dict, *, grid_reference_path=None, iss
         "schema_version": spec.MODEL_VERSION_SCHEMA,
         "model_name": card.get("model_name", spec.MODEL_NAME),
         "model_id": model_id,
+        "checkpoint_file": card.get("checkpoint_file"),
+        "checkpoint_sha256": card.get("checkpoint_sha256"),
         "algorithm": card.get("algorithm", "RandomForestClassifier"),
         "horizon_weeks": int(spec.HORIZON_WEEKS),
         "forecast_days": int(spec.FORECAST_DAYS),
@@ -279,11 +377,9 @@ def _score_frame(raw_df, estimator, card: dict, *, grid_reference_path=None, iss
         "cells": int(len(cells_df)),
         "regions": int(len(regions_df)),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "trained_at": card.get("trained_at"),
         "train_target_end": card.get("train_target_end"),
-        "warehouse_fingerprint": card.get("warehouse_fingerprint"),
+        "sklearn_version": card.get("sklearn_version"),
         "source_coverage": source_coverage,
-        "split": card.get("split"),
         "metrics_summary": card.get("metrics_summary"),
         "baselines": card.get("baselines"),
         "feature_importance_by_source": card.get("feature_importance_by_source"),
@@ -302,7 +398,7 @@ def predict_frame(
     grid_reference_path: str | Path | None = None,
     issue_date=None,
 ):
-    """Shared ``predict(input_df) -> cells_df`` entrypoint for both notebooks and server."""
+    """Shared ``predict(input_df) -> cells_df`` entrypoint using an existing checkpoint."""
     estimator, card = load_model_bundle(model_path)
     cells_df, _regions_df, _meta = _score_frame(
         input_df,

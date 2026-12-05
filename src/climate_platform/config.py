@@ -102,9 +102,12 @@ class Settings(BaseSettings):
     ENABLE_MONITOR: bool = True
     # Read-only directory containing fallback scenario fixtures (e.g. OUTLIER).
     MONITOR_DEMO_DIR: str = "test-data/artifacts/isolated"
-    # Optional scenario name (e.g. "OUTLIER") served automatically on /api/* whenever live
-    # serving has no crawled data yet; switches immediately to live data once serving is populated.
+    # Optional scenario name (e.g. "OUTLIER") served on /api/*.
     MONITOR_DEMO_FALLBACK: str = ""
+    # How MONITOR_DEMO_FALLBACK combines with live crawled serving data:
+    # - "merge" (default): keep test-data baseline and append live crawled batches/outliers/alerts.
+    # - "fallback": serve test-data only while live serving is empty; switch fully to live once populated.
+    MONITOR_DEMO_MODE: str = "merge"
     # /api/* exposes every serving dataset and mutates the alert ledger; require an API key
     # (or a Portal session when Portal is enabled) unless explicitly disabled for a demo.
     MONITOR_AUTH_REQUIRED: bool = True

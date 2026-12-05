@@ -1,7 +1,8 @@
-# Drought prediction ML stack (Random Forest classifier in Dagster worker & CLI).
+# Drought prediction ML inference stack (pre-trained Random Forest checkpoint in Dagster worker & CLI).
 # Installed only in Dockerfile.medallion-worker (Python 3.12, 4GB RAM) — the lean API image
 # reads precomputed Parquet/JSON from the versioned serving layer and never imports scikit-learn.
-scikit-learn==1.7.0
+# Pinned to scikit-learn==1.6.1 to match model_checkpoint.joblib without version drift.
+scikit-learn==1.6.1
 scipy==1.16.0
 joblib==1.5.1
 threadpoolctl==3.6.0
