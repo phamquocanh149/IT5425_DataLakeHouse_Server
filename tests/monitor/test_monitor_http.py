@@ -446,6 +446,76 @@ def test_outlier_merge_keeps_test_data_when_live_crawled_data_added(tmp_path, mo
     alerts._INITIALIZED.clear()
 
 
+@pytest.mark.skipif(
+    not (_has_parquet() and (_TEST_DATA_ISOLATED / "OUTLIER" / "incident" / "serving").is_dir()),
+    reason="requires pandas/pyarrow and test-data OUTLIER fixture",
+)
+def test_outlier_anchor_date_shifts_all_endpoints_to_march_2020(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(settings, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(settings, "LOCAL_DATA_DIR", "data_lake")
+    monkeypatch.setattr(settings, "METADATA_DIR", "metadata")
+    monkeypatch.setattr(settings, "MONITOR_DEMO_DIR", str(_TEST_DATA_ISOLATED))
+    monkeypatch.setattr(settings, "MONITOR_DEMO_FALLBACK", "OUTLIER")
+    monkeypatch.setattr(settings, "MONITOR_DEMO_MODE", "merge")
+    monkeypatch.setattr(settings, "MONITOR_DEMO_ANCHOR_DATE", "2020-03")
+    demo.clear_cache()
+    alerts._INITIALIZED.clear()
+
+    app = FastAPI()
+    app.include_router(monitor_router())
+    http = TestClient(app, headers={"X-API-Key": "test-only-admin"})
+
+    expected_latest = int(datetime(2020, 3, 31, tzinfo=timezone.utc).timestamp() * 1000)
+    expected_prev = int(datetime(2020, 3, 24, tzinfo=timezone.utc).timestamp() * 1000)
+    expected_first = int(datetime(2019, 10, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+    st = http.get("/api/status").json()
+    assert st["now"] == expected_latest + 3_600_000
+    assert all(f["latestSlot"] == expected_latest for f in st["feeds"])
+
+    batches = http.get("/api/batches?feedId=nldas_hourly").json()
+    assert len(batches) == 27
+    assert batches[0]["slot"] == expected_first
+    assert batches[-1]["slot"] == expected_latest
+    assert batches[-1]["id"].endswith("20200331")
+
+    # Query window filtering operates in shifted coordinates.
+    window = http.get(
+        f"/api/batches?feedId=nldas_hourly&from={expected_prev}&to={expected_latest}"
+    ).json()
+    assert [b["slot"] for b in window] == [expected_prev, expected_latest]
+
+    outliers = http.get("/api/outliers?feedId=nldas_hourly").json()
+    by_feat = {o["featureId"]: o for o in outliers}
+    assert by_feat["snod"]["slot"] == expected_prev
+    assert by_feat["soilm"]["slot"] == expected_latest
+
+    alert_list = http.get("/api/alerts").json()
+    snod_alert = next(a for a in alert_list if a["featureId"] == "snod")
+    soilm_alert = next(a for a in alert_list if a["featureId"] == "soilm")
+    assert snod_alert["slot"] == expected_prev
+    assert snod_alert["batchIds"] == ["B-OUTLIER-nldas_hourly-20200324"]
+    assert soilm_alert["slot"] == expected_latest
+    assert soilm_alert["batchIds"] == ["B-OUTLIER-nldas_hourly-20200331"]
+
+    sp = http.get("/api/spatial").json()
+    assert sp["at"] == expected_latest
+    assert sp["usdmSlot"] == expected_latest
+
+    hist = http.get("/api/usdm/history").json()
+    assert hist[0]["weekDate"] == "2019-10-01"
+    assert hist[-1]["weekDate"] == "2020-03-31"
+    assert hist[-1]["slot"] == expected_latest
+
+    outlook = http.get("/api/regions/NW/outlook").json()
+    assert outlook["at"] == expected_latest
+
+    demo.clear_cache()
+    alerts._INITIALIZED.clear()
+
+
 def test_serve_monitor_ui_auto_binds_default_api():
     import importlib.util
 

@@ -108,6 +108,9 @@ class Settings(BaseSettings):
     # - "merge" (default): keep test-data baseline and append live crawled batches/outliers/alerts.
     # - "fallback": serve test-data only while live serving is empty; switch fully to live once populated.
     MONITOR_DEMO_MODE: str = "merge"
+    # Optional target anchor date ("YYYY-MM-DD" or "YYYY-MM") to shift the demo scenario's
+    # latest weekly slot to (e.g. "2020-03-31"), snapping by whole weeks to keep weekday alignment.
+    MONITOR_DEMO_ANCHOR_DATE: str = ""
     # /api/* exposes every serving dataset and mutates the alert ledger; require an API key
     # (or a Portal session when Portal is enabled) unless explicitly disabled for a demo.
     MONITOR_AUTH_REQUIRED: bool = True

@@ -46,6 +46,8 @@ MONITOR_AUTH_REQUIRED=false
 # Mặc định dùng OUTLIER kết hợp dữ liệu crawl thật (merge); đặt MONITOR_DEMO_FALLBACK= rỗng nếu chỉ chạy dữ liệu thật
 MONITOR_DEMO_FALLBACK=OUTLIER
 MONITOR_DEMO_MODE=merge
+# Dịch mốc cuối của test-data OUTLIER về cuối tháng 3/2020 (để trống nếu giữ nguyên năm 2023)
+MONITOR_DEMO_ANCHOR_DATE=2020-03-31
 ```
 
 ### 2.2. Thư mục `test-data/` (Tùy chọn — dùng cho fallback `OUTLIER`)
