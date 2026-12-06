@@ -28,6 +28,26 @@ def test_default_catalog_mirrors_dashboard_contract():
     assert any(zone.startswith("lv:") for zone in catalog["zones"])
 
 
+def test_default_catalog_schedule_matches_serving_slots():
+    # The dashboard rebuilds each feed's expected-slot grid from cadence/weekday/atHour,
+    # so those must describe the serving slot boundary (weekly = validity Tuesday =
+    # JS getUTCDay 2; every slot at UTC 00:00), not the publication time. NLDAS is served as
+    # a weekly aggregate, so its slot grid is weekly too. USGS is served from Gold
+    # ``grid_weekly`` (weekly Tuesday validity), so it is weekly as well.
+    schedule = {
+        feed["id"]: (feed["cadence"], feed.get("weekday"), feed.get("atHour"))
+        for dataset in default_catalog("v1")["datasets"]
+        for feed in dataset["feeds"]
+    }
+    assert schedule == {
+        "usdm_weekly": ("weekly", 2, 0),
+        "nldas_hourly": ("weekly", 2, 0),
+        "usgs_daily": ("weekly", 2, 0),
+        "noaa_tele": ("daily", None, 0),
+        "noaa_enso": ("weekly", 2, 0),
+    }
+
+
 def test_write_catalog_is_stable_and_checksummed(tmp_path):
     path = write_catalog(tmp_path, "v1")
     payload = read_json(path)

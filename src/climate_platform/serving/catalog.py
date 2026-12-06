@@ -30,8 +30,11 @@ DATASETS = [
                 "id": "usdm_weekly",
                 "name": "Bản đồ hạn hằng tuần",
                 "cadence": "weekly",
-                "weekday": 4,
-                "atHour": 13,
+                # Slot is the batch's data timestamp (USDM validity Tuesday, UTC 00:00),
+                # not the Thursday publication time; the dashboard rebuilds the expected
+                # slot grid from these fields so they must match the serving slot.
+                "weekday": 2,
+                "atHour": 0,
                 "latencyMin": 30,
                 "slaMin": 360,
                 "durationMin": 20,
@@ -65,13 +68,21 @@ DATASETS = [
             {
                 "id": "nldas_hourly",
                 "name": "Tệp NLDAS theo giờ",
-                "cadence": "hourly",
+                # Serving aggregates NLDAS to a weekly product (Tuesday validity, UTC 00:00), so
+                # the slot grid must be weekly to match the built slots (see silver/nldas, gold).
+                "cadence": "weekly",
+                "weekday": 2,
+                "atHour": 0,
                 "latencyMin": 40,
                 "slaMin": 60,
                 "durationMin": 8,
                 "unitRows": "ô lưới",
                 "features": [
-                    {"id": "apcp", "label": "Lượng mưa", "unit": "kg/m2", "range": [0, 60]},
+                    # Serving aggregates NLDAS to a weekly product and ``apcp`` is a weekly
+                    # sum (see silver/nldas), so the range must cover weekly magnitudes, not
+                    # the hourly one. A weekly field mean reaches ~385 kg/m2, so 1000 leaves
+                    # headroom while still catching a gross/unit error.
+                    {"id": "apcp", "label": "Lượng mưa", "unit": "kg/m2", "range": [0, 1000]},
                     {
                         "id": "evp",
                         "label": "Bốc thoát hơi",
@@ -132,13 +143,22 @@ DATASETS = [
             {
                 "id": "usgs_daily",
                 "name": "Lưu lượng ngày theo trạm",
-                "cadence": "daily",
-                "atHour": 6,
+                # Serving aggregates USGS to a weekly product (weekly Tuesday validity,
+                # UTC 00:00), so the slot grid must be weekly to match the built slots
+                # (see silver/usgs weekly + gold grid_weekly). Declaring it daily makes the
+                # dashboard expect 7 slots per real batch and mark 6 of them as missing.
+                "cadence": "weekly",
+                "weekday": 2,
+                "atHour": 0,
                 "latencyMin": 45,
                 "slaMin": 180,
                 "durationMin": 25,
                 "unitRows": "trạm",
                 "baselineNull": 0.334,
+                # USGS is a station network: it normally reports ~70% of the reference grid
+                # (and fewer stations per region), so completeness is judged against this
+                # baseline instead of a full-grid 1.0.
+                "baselineCompleteness": 0.7,
                 "features": [
                     {
                         "id": "percFlow7day",
@@ -176,7 +196,7 @@ DATASETS = [
                 "id": "noaa_tele",
                 "name": "Chỉ số teleconnection ngày",
                 "cadence": "daily",
-                "atHour": 12,
+                "atHour": 0,
                 "latencyMin": 60,
                 "slaMin": 240,
                 "durationMin": 2,
@@ -184,15 +204,15 @@ DATASETS = [
                 "features": [
                     {"id": "pna", "label": "PNA", "unit": "chỉ số", "range": [-5, 5], "flat": True},
                     {"id": "nao", "label": "NAO", "unit": "chỉ số", "range": [-5, 5], "flat": True},
-                    {"id": "ao", "label": "AO", "unit": "chỉ số", "range": [-6, 6], "flat": True},
+                    {"id": "ao", "label": "AO", "unit": "chỉ số", "range": [-8, 8], "flat": True},
                 ],
             },
             {
                 "id": "noaa_enso",
                 "name": "ENSO Niño 3.4 tuần",
                 "cadence": "weekly",
-                "weekday": 1,
-                "atHour": 15,
+                "weekday": 2,
+                "atHour": 0,
                 "latencyMin": 60,
                 "slaMin": 720,
                 "durationMin": 2,
@@ -295,7 +315,10 @@ LEVELS = ["Không hạn", "D0", "D1", "D2", "D3", "D4"]
 DIRECTIONS = ["N", "S", "E", "W", "C"]
 
 UNIT_NOTES = {
-    "apcp": "hourly block-sum over 4x4 native pixels (see silver/nldas; not mm/week)",
+    "apcp": (
+        "weekly sum of the hourly block-sum over 4x4 native pixels (see silver/nldas; "
+        "a per-week block-sum, not mm/week)"
+    ),
     "evp": "hourly mean; negative values are valid (evaporation direction)",
     "pevap": "hourly mean; negative values are valid",
     "pevpr": "hourly mean; negative values are valid",

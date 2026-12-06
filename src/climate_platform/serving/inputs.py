@@ -8,7 +8,8 @@ arguments :func:`climate_platform.serving.refresh.refresh_source` expects.
 Per-source cache layout (as written by the publishers):
 
 - ``noaa``  — ``<cache>/noaa/silver/climate_daily.parquet`` + ``<cache>/noaa/gold/climate_weekly.parquet``
-- ``nldas`` — ``<cache>/nldas/silver/hourly/product=*/date=*/hour=*/data.parquet``
+- ``nldas`` — weekly ``<cache>/nldas/gold/<PRODUCT>/year=*/data.parquet`` (falls back to the
+  legacy hourly ``<cache>/nldas/silver/hourly/product=*/date=*/hour=*/data.parquet``)
 - ``usdm``  — ``<cache>/usdm/source/gold/data/usdmfinal.csv``
 - ``usgs``  — the latest completed ``silver``/``weekly``/``gold`` run directories, from a
   bundle snapshot (``<cache>/usgs/bundles/<sha>/{silver,gold}``) or the legacy
@@ -73,10 +74,16 @@ def _noaa_inputs(source_root: Path) -> ServingInputs:
 
 
 def _nldas_inputs(source_root: Path) -> ServingInputs:
+    # The current NLDAS medallion aggregates each week into wide ``gold/<PRODUCT>/year=*``
+    # tables; the legacy hourly ``silver/hourly/product=/date=/hour=`` tree is only a fallback.
+    gold = source_root / "gold"
+    weekly = sorted(gold.glob("*/year=*/data.parquet"))
+    if weekly:
+        return ServingInputs((gold,), {"gold_root": gold})
     silver = source_root / "silver"
     hours = sorted(silver.glob("hourly/product=*/date=*/hour=*"))
     if not hours:
-        return ServingInputs(reason="no NLDAS hourly Silver in cache")
+        return ServingInputs(reason="no NLDAS weekly Gold or hourly Silver in cache")
     return ServingInputs((silver,), {"silver_root": silver})
 
 

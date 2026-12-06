@@ -1,7 +1,7 @@
 """SQLAlchemy warehouse repository for USDM builds/attempts/gold cells.
 
 The warehouse database is local-only; it stores build lineage, per-week attempts and the
-Gold projection used by the Portal release snapshot.
+Gold projection used by the weekly warehouse.
 """
 
 from contextlib import contextmanager

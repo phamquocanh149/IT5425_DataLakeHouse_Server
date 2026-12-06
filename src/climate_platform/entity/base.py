@@ -23,12 +23,6 @@ class RegistryBase(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
-class ControlBase(DeclarativeBase):
-    """``control.sqlite3`` — Portal users, sessions, grants and control state."""
-
-    metadata = MetaData(naming_convention=NAMING_CONVENTION)
-
-
 class WarehouseBase(DeclarativeBase):
     """``warehouse.sqlite3`` — USDM builds, attempts and gold cells."""
 

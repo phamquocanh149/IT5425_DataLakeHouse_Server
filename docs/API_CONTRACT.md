@@ -128,15 +128,18 @@ a Docker volume shared with the Dagster workers); alerts come from the mutable l
 | GET | `/api/spatial?at=` | `serving/nldas/hourly/date=/hour=/cells.parquet` + `serving/usgs/stations` |
 | GET | `/api/usdm/history?weeks=` | `serving/usdm/history/year=*` (`[{slot, weekDate, levels}]`) |
 | GET | `/api/regions/{id}/outlook` | last N hourly serving cells + `fc` from `serving/forecast/drought/regions.parquet` when built |
-| GET | `/api/forecast/drought?region=&state=&limit=` | cell-level `t+1` USDM drought Random Forest forecast (`serving/forecast/drought/cells.parquet`) |
-| GET | `/api/forecast/drought/regions` | region-level `t+1` drought forecast summaries (`serving/forecast/drought/regions.parquet`) |
+| GET | `/api/forecast/drought?at=&week=&region=&state=&limit=` | cell-level `t+1` USDM drought Random Forest forecast (`serving/forecast/drought/cells.parquet`), selected **as-of the dashboard time** (`at` epoch ms UTC, or `week=YYYY-MM-DD`); echoes `requestedWeek/asOfWeek/targetWeek/inRange/selection` |
+| GET | `/api/forecast/drought/regions?at=&week=` | region-level `t+1` drought forecast summaries (`serving/forecast/drought/regions.parquet`) for the same as-of week selection |
 | GET | `/api/forecast/drought/model` | active pre-trained Random Forest checkpoint metadata, hyperparameters & per-source feature importances (`serving/forecast/drought/meta.json`) |
 | GET | `/api/outliers?feedId=&from=&to=&feature=&threshold=&limit=` | precomputed feature z-scores + `hot_cells` (`OUTLIER` DTOs with `hotCells` + `where`) |
 | GET | `/api/alerts?status=` | `metadata/monitor.sqlite3` |
 | POST | `/api/alerts` | create an alert (ledger) |
 | POST | `/api/alerts/{id}/ack` | set status `ack` |
 | POST | `/api/alerts/{id}/resolve` body `{note}` | set status `resolved` + note |
-| GET (SSE) | `/api/stream` | `data: {"type": "tick|alert|alertUpdate", ...}` |
+| GET | `/api/incidents` | injectable targets (`feeds` → `features`) + anomaly `types` + active injections (`{feeds, types, active, activeList, alerts, hasLive}`) |
+| POST | `/api/incidents/inject` body `{feedId, featureId, type, region?, slot?}` | fabricate an abnormal batch from the latest real batch of that feed/feature (or at an explicit `slot`), detect it, and serve it as an in-memory overlay |
+| POST | `/api/incidents/clear` body `{id?}` | remove one injected incident by id, or every incident when omitted |
+| GET (SSE) | `/api/stream` | `data: {"type": "tick|reset|alert|alertUpdate", ...}` |
 
 `/api/*` is enabled when `ENABLE_MONITOR=True` (default). It is not behind the ingestion
 API-key middleware; keep the loopback binding / edge TLS as for the rest of the deployment.
@@ -166,16 +169,31 @@ return **404**; invalid alert transitions/payloads return **400**.
 See `docs/BUCKET_LAYOUT_V2.md`. `scripts/process_data/serving/build_serving.py` subcommands:
 `catalog`, `grid`, `hourly-silver`, `usdm`, `nldas-hourly`, `feeds`, `alerts`, `all`.
 
-### Single `/api/*` Path with `OUTLIER` Merge / Fallback
+### Synthetic incident injection (`/api/incidents/*`)
 
-The dashboard always talks to the single `/api/*` path. When `MONITOR_DEMO_FALLBACK=OUTLIER` is
-set (default in `compose.yaml`, mounting `test-data/artifacts/isolated` read-only at
-`MONITOR_DEMO_DIR`), `/api/*` evaluates the `OUTLIER` fixture through the real `service.py` +
-`rules.py` detector with an in-memory alert store:
+There are no prebuilt scenario files. The dashboard calls `GET /api/incidents` to list
+`feeds` (each with `features`) and anomaly `types`, then `POST /api/incidents/inject` with
+`{feedId, featureId, type, region?, slot?}`. The backend
+(`src/climate_platform/modules/monitor/inject.py`) fabricates an abnormal **next slot** by
+perturbing the latest real batch for that feature, runs the real `rules.py` detector on the
+fabricated rows in memory, and serves the result as an overlay:
 
-- `MONITOR_DEMO_MODE=merge` (default): keeps the `OUTLIER` test-data baseline active even after
-  crawled Parquet files appear in `data_lake/serving`, appending live crawled batches, outliers,
-  alerts, and spatial updates alongside `test-data` (and emitting an SSE `reset` event when new
-  live Parquet files arrive).
-- `MONITOR_DEMO_MODE=fallback`: serves `OUTLIER` only while `data_lake/serving` is empty, then
-  switches to 100% live data once crawled serving Parquet files exist.
+- `slot` (epoch ms, optional) pins the fabricated batch to an explicit slot instead of
+  `latest real slot + one cadence`. The time-travel dashboard passes the next slot of its own
+  simulated clock so the fault lands on the point about to arrive and appears when the user
+  advances the clock. Because the serving log spans the whole dataset while the demo clock
+  travels inside it, that target slot usually already has a real batch; the synthetic row
+  therefore **replaces the live row for that exact slot** (`source="synthetic"` wins on
+  overlap) while every other live row is untouched.
+
+- `OUTLIER`, `UNIT_SHIFT`, `OUT_OF_RANGE`, `NULL_SPIKE`, `FLATLINE` perturb the feature value
+  (FLATLINE only for features declared `flat=true`).
+- `LATE_BATCH`, `LOW_COMPLETENESS`, `REGION_OUTAGE`, `SCHEMA_DRIFT`, `DUPLICATE_BATCH` change
+  slot metadata only.
+- While an injection is active, `/api/batches` and `/api/outliers` merge the synthetic rows
+  (`source="synthetic"`) with live crawled rows (`source="live"`), and `/api/alerts` returns the
+  detected alerts from an in-memory ledger. `data_lake/serving` and `metadata/monitor.sqlite3`
+  are never touched. `POST /api/incidents/clear` removes one (by `id`) or every injection.
+
+The monitor-ui freezes its simulation clock while the inject request is in flight and resumes
+when the response arrives, so a slow fabrication never lets the clock drift past the new slot.

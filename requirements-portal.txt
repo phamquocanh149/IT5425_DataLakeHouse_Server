@@ -1,2 +1,0 @@
-# Data Portal uses password/session auth and only needs the base requirements.
--r requirements.txt

@@ -1,11 +1,10 @@
-from pathlib import Path
-
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pathlib import Path
 
 from climate_platform.config import settings
-from climate_platform.modules.monitor import alerts, demo
+from climate_platform.modules.monitor import alerts, inject
 from climate_platform.modules.monitor.controller import monitor_router
 
 
@@ -19,7 +18,6 @@ def _has_parquet() -> bool:
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_TEST_DATA_ISOLATED = _REPO_ROOT / "test-data" / "artifacts" / "isolated"
 
 
 @pytest.fixture
@@ -27,9 +25,11 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "BASE_DIR", tmp_path)
     monkeypatch.setattr(settings, "METADATA_DIR", "metadata")
     alerts._INITIALIZED.clear()
+    inject.clear_cache()
     app = FastAPI()
     app.include_router(monitor_router())
     yield TestClient(app, headers={"X-API-Key": "test-only-admin"})
+    inject.clear_cache()
     alerts._INITIALIZED.clear()
 
 
@@ -149,19 +149,6 @@ def test_outliers_endpoint_returns_dto_and_requires_auth(tmp_path, monkeypatch):
     assert response.json() == sample
 
 
-def test_demo_fallback_rejects_invalid_or_missing_scenario(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "BASE_DIR", tmp_path)
-    monkeypatch.setattr(settings, "MONITOR_DEMO_DIR", str(tmp_path / "demo_root"))
-    demo.clear_cache()
-
-    monkeypatch.setattr(settings, "MONITOR_DEMO_FALLBACK", "bad.name")
-    assert demo.fallback_context() is None
-
-    monkeypatch.setattr(settings, "MONITOR_DEMO_FALLBACK", "UNKNOWN")
-    assert demo.fallback_context() is None
-    demo.clear_cache()
-
-
 @pytest.mark.skipif(not _has_parquet(), reason="pandas/pyarrow required for Parquet serving E2E")
 def test_serving_to_monitor_http_outlier_end_to_end(tmp_path, monkeypatch):
     import pandas as pd
@@ -235,112 +222,76 @@ def test_serving_to_monitor_http_outlier_end_to_end(tmp_path, monkeypatch):
     alerts._INITIALIZED.clear()
 
 
-@pytest.mark.skipif(
-    not (_has_parquet() and (_TEST_DATA_ISOLATED / "OUTLIER" / "incident" / "serving").is_dir()),
-    reason="requires pandas/pyarrow and test-data OUTLIER fixture",
-)
-def test_outlier_fallback_end_to_end_on_single_api_and_live_isolation(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "BASE_DIR", tmp_path)
-    monkeypatch.setattr(settings, "LOCAL_DATA_DIR", "data_lake")
-    monkeypatch.setattr(settings, "METADATA_DIR", "metadata")
-    monkeypatch.setattr(settings, "MONITOR_DEMO_DIR", str(_TEST_DATA_ISOLATED))
-    monkeypatch.setattr(settings, "MONITOR_DEMO_FALLBACK", "OUTLIER")
-    alerts._INITIALIZED.clear()
-    demo.clear_cache()
+def test_incidents_lists_targets_and_injects_synthetic_outlier(client):
+    listed = client.get("/api/incidents")
+    assert listed.status_code == 200
+    body = listed.json()
+    feed_ids = {feed["feedId"] for feed in body["feeds"]}
+    assert "nldas_hourly" in feed_ids
+    assert {item["id"] for item in body["types"]} >= {"OUTLIER", "UNIT_SHIFT"}
+    assert body["active"] == [] and body["activeList"] == []
 
-    app = FastAPI()
-    app.include_router(monitor_router())
-    http = TestClient(app, headers={"X-API-Key": "test-only-admin"})
-
-    status = http.get("/api/status").json()
-    assert 1672531200000 <= status["now"] <= 1704067200000
-
-    # Weekly synthetic feeds align with JS Date.getUTCDay() (Tuesday = 2) so charts match slots.
-    cat = http.get("/api/catalog").json()
-    for ds in cat["datasets"]:
-        for feed in ds["feeds"]:
-            assert feed["weekday"] == 2
-
-    # Batches filter out UNMAPPED region keys so dashboard regionCompleteness never throws.
-    valid_regions = {r["id"] for r in cat["regions"]}
-    batches = http.get("/api/batches?feedId=nldas_hourly&limit=2").json()
-    assert batches and all(set(b["regionRows"]) <= valid_regions for b in batches)
-
-    # Spatial cells are enriched with lon/lat coordinates so the map renders.
-    spatial = http.get("/api/spatial").json()
-    assert spatial["cells"] and all(
-        c["lon"] is not None and c["lat"] is not None for c in spatial["cells"]
+    injected = client.post(
+        "/api/incidents/inject",
+        json={"feedId": "nldas_hourly", "featureId": "soilm", "type": "OUTLIER"},
     )
+    assert injected.status_code == 200
+    result = injected.json()
+    assert len(result["active"]) == 1
+    assert result["active"][0]["feedId"] == "nldas_hourly"
+    assert result["active"][0]["type"] == "OUTLIER"
+    assert result["alerts"] >= 1
+    assert result["batch"]["features"]["soilm"]["z"] > 4
 
-    outliers = http.get("/api/outliers?feedId=nldas_hourly").json()
-    features = {item["featureId"]: item for item in outliers}
-    assert {"snod", "soilm"} <= set(features)
-    assert features["snod"]["where"]["region"] == "NW"
-    assert features["snod"]["where"]["states"] == ["Idaho", "Oregon", "Washington"]
-    assert len(features["snod"]["hotCells"]) == 50
+    batches = client.get("/api/batches?feedId=nldas_hourly").json()
+    assert batches and batches[-1]["source"] == "synthetic"
+    assert any(flag["type"] == "OUTLIER" for flag in batches[-1]["flags"])
 
-    alert_list = http.get("/api/alerts").json()
-    snod_alert = next(a for a in alert_list if a["type"] == "OUTLIER" and a["featureId"] == "snod")
-    assert snod_alert["severity"] == "warning"
-    assert snod_alert["region"] == "NW"
-    assert snod_alert["where"]["region"] == "NW"
+    outliers = client.get("/api/outliers?feedId=nldas_hourly").json()
+    assert any(item["featureId"] == "soilm" for item in outliers)
+
+    alert_list = client.get("/api/alerts").json()
     assert any(a["type"] == "OUTLIER" and a["featureId"] == "soilm" for a in alert_list)
-
-    acked = http.post(f"/api/alerts/{snod_alert['id']}/ack")
-    assert acked.status_code == 200 and acked.json()["status"] == "ack"
-
-    # Live alert SQLite DB remains untouched while serving fallback OUTLIER data.
-    assert not alerts.db_path().exists()
-    demo.clear_cache()
-    alerts._INITIALIZED.clear()
-
-
-def test_monitor_demo_fallback_serves_demo_until_live_serving_exists(tmp_path, monkeypatch):
-    scenario_serving = (
-        tmp_path / "demo_root" / "OUTLIER" / "incident" / "serving" / "catalog" / "v1"
-    )
-    scenario_serving.mkdir(parents=True)
-    (scenario_serving / "catalog.json").write_text(
-        '{"datasets": [], "demoMarker": "OUTLIER"}', encoding="utf-8"
-    )
-
-    monkeypatch.setattr(settings, "BASE_DIR", tmp_path)
-    monkeypatch.setattr(settings, "LOCAL_DATA_DIR", "data_lake")
-    monkeypatch.setattr(settings, "METADATA_DIR", "metadata")
-    monkeypatch.setattr(settings, "MONITOR_DEMO_DIR", str(tmp_path / "demo_root"))
-    monkeypatch.setattr(settings, "MONITOR_DEMO_FALLBACK", "OUTLIER")
-    monkeypatch.setattr(settings, "MONITOR_DEMO_MODE", "fallback")
-    demo.clear_cache()
-    alerts._INITIALIZED.clear()
-
-    app = FastAPI()
-    app.include_router(monitor_router())
-    http = TestClient(app, headers={"X-API-Key": "test-only-admin"})
-
-    # No live serving Parquet yet -> /api/catalog automatically falls back to OUTLIER demo.
-    assert http.get("/api/catalog").json().get("demoMarker") == "OUTLIER"
+    # Injected alerts stay in memory; the live SQLite ledger is never created.
     assert not alerts.db_path().exists()
 
-    # Once real crawled serving Parquet exists -> /api/* switches immediately to live data.
-    live_slot = (
-        tmp_path / "data_lake" / "serving" / "feeds" / "nldas_hourly" / "slots" / "year=2026"
+    cleared = client.post("/api/incidents/clear", json={})
+    assert cleared.status_code == 200
+    assert cleared.json()["activeList"] == []
+    assert client.get("/api/incidents").json()["active"] == []
+
+
+def test_incidents_inject_rejects_invalid_targets(client):
+    unknown_feed = client.post(
+        "/api/incidents/inject", json={"feedId": "NOPE", "featureId": "soilm", "type": "OUTLIER"}
     )
-    live_slot.mkdir(parents=True)
-    (live_slot / "data.parquet").write_bytes(b"stub")
+    assert unknown_feed.status_code == 400
+    unknown_type = client.post(
+        "/api/incidents/inject",
+        json={"feedId": "nldas_hourly", "featureId": "soilm", "type": "NOPE"},
+    )
+    assert unknown_type.status_code == 400
+    unknown_feature = client.post(
+        "/api/incidents/inject",
+        json={"feedId": "nldas_hourly", "featureId": "nope", "type": "OUTLIER"},
+    )
+    assert unknown_feature.status_code == 400
+    # FLATLINE only makes sense for features declared flat=true (soilm is flat, apcp is not).
+    non_flat = client.post(
+        "/api/incidents/inject",
+        json={"feedId": "nldas_hourly", "featureId": "apcp", "type": "FLATLINE"},
+    )
+    assert non_flat.status_code == 400
+    mistyped = client.post(
+        "/api/incidents/inject",
+        json={"feedId": "nldas_hourly", "featureId": "soilm", "type": 5},
+    )
+    assert mistyped.status_code == 400
+    assert client.get("/api/incidents").json()["activeList"] == []
 
-    assert demo.has_live_serving_data() is True
-    live_catalog = http.get("/api/catalog").json()
-    assert "demoMarker" not in live_catalog
-    assert http.get("/api/alerts").json() == []
-    demo.clear_cache()
-    alerts._INITIALIZED.clear()
 
-
-@pytest.mark.skipif(
-    not (_has_parquet() and (_TEST_DATA_ISOLATED / "OUTLIER" / "incident" / "serving").is_dir()),
-    reason="requires pandas/pyarrow and test-data OUTLIER fixture",
-)
-def test_outlier_merge_keeps_test_data_when_live_crawled_data_added(tmp_path, monkeypatch):
+@pytest.mark.skipif(not _has_parquet(), reason="pandas/pyarrow required for Parquet serving E2E")
+def test_incidents_inject_merges_with_live_serving(tmp_path, monkeypatch):
     import pandas as pd
 
     from climate_platform.modules.monitor import rules
@@ -349,22 +300,9 @@ def test_outlier_merge_keeps_test_data_when_live_crawled_data_added(tmp_path, mo
     monkeypatch.setattr(settings, "BASE_DIR", tmp_path)
     monkeypatch.setattr(settings, "LOCAL_DATA_DIR", "data_lake")
     monkeypatch.setattr(settings, "METADATA_DIR", "metadata")
-    monkeypatch.setattr(settings, "MONITOR_DEMO_DIR", str(_TEST_DATA_ISOLATED))
-    monkeypatch.setattr(settings, "MONITOR_DEMO_FALLBACK", "OUTLIER")
-    monkeypatch.setattr(settings, "MONITOR_DEMO_MODE", "merge")
-    demo.clear_cache()
     alerts._INITIALIZED.clear()
+    inject.clear_cache()
 
-    app = FastAPI()
-    app.include_router(monitor_router())
-    http = TestClient(app, headers={"X-API-Key": "test-only-admin"})
-
-    # Phase 1: before crawl -> pure OUTLIER test-data, live SQLite stays untouched.
-    before_batches = http.get("/api/batches?feedId=nldas_hourly").json()
-    assert len(before_batches) == 27
-    assert not alerts.db_path().exists()
-
-    # Phase 2: crawl adds real live NLDAS hourly data in 2026 with a live tsoil outlier.
     grid = pd.DataFrame(
         [
             {
@@ -374,146 +312,131 @@ def test_outlier_merge_keeps_test_data_when_live_crawled_data_added(tmp_path, mo
                 "region": "NW",
                 "dir": "W",
                 "state": "Washington",
-            },
-            {
-                "cell_id": "D8",
-                "lon": -121.25,
-                "lat": 45.75,
-                "region": "NW",
-                "dir": "W",
-                "state": "Oregon",
-            },
+            }
         ]
     )
     rows = []
-    base_slot = 1780000000000  # 2026-05-27 UTC
+    base_slot = 1780000000000
     for idx in range(6):
-        slot = base_slot + idx * 3_600_000
-        val = 315.0 if idx == 5 else 290.0 + (idx % 2) * 0.5
-        for cell_id in ("C6", "D8"):
-            rows.append({"slot": slot, "feature_id": "tsoil", "cell_id": cell_id, "value": val})
+        rows.append(
+            {
+                "slot": base_slot + idx * 3_600_000,
+                "feature_id": "tsoil",
+                "cell_id": "C6",
+                "value": 290.0 + (idx % 2) * 0.5,
+            }
+        )
     serving_dir = tmp_path / "data_lake" / "serving"
     build_feed_tables("nldas_hourly", pd.DataFrame(rows), grid, serving_dir)
     rules.scan(root=serving_dir, feeds=["nldas_hourly"])
-
-    # Catalog marks merged=True; crawled feed uses live hourly cadence, uncrawled feeds keep demo.
-    cat = http.get("/api/catalog").json()
-    assert cat.get("merged") is True
-    assert cat.get("demoScenario") == "OUTLIER"
-    feeds_by_id = {f["id"]: f for ds in cat["datasets"] for f in ds["feeds"]}
-    assert feeds_by_id["nldas_hourly"]["cadence"] == "hourly"
-    assert feeds_by_id["usgs_daily"]["cadence"] == "weekly"
-
-    # Batches preserve all 27 test-data batches AND append the 6 newly crawled batches.
-    merged_batches = http.get("/api/batches?feedId=nldas_hourly").json()
-    assert len(merged_batches) == 27 + 6
-    assert merged_batches[0]["slot"] < 1700000000000
-    assert merged_batches[0]["source"] == "test-data"
-    assert merged_batches[-1]["slot"] == base_slot + 5 * 3_600_000
-    assert merged_batches[-1]["source"] == "live"
-
-    # Outliers include both test-data (snod, soilm) and live crawled (tsoil).
-    merged_outliers = http.get("/api/outliers?feedId=nldas_hourly").json()
-    outlier_features = {item["featureId"] for item in merged_outliers}
-    assert {"snod", "soilm", "tsoil"} <= outlier_features
-
-    # Alerts include both live crawled alert (tsoil) and test-data alerts (snod, soilm).
-    merged_alerts = http.get("/api/alerts").json()
-    live_alert = next(
-        a for a in merged_alerts if a["type"] == "OUTLIER" and a["featureId"] == "tsoil"
-    )
-    demo_alert = next(
-        a for a in merged_alerts if a["type"] == "OUTLIER" and a["featureId"] == "snod"
-    )
-    assert live_alert["source"] == "live"
-    assert demo_alert["source"] == "test-data"
-    assert http.post(f"/api/alerts/{live_alert['id']}/ack").json()["status"] == "ack"
-    assert http.post(f"/api/alerts/{demo_alert['id']}/ack").json()["status"] == "ack"
-
-    # Status combines batch counts and advances now past the newest crawled slot.
-    st = http.get("/api/status").json()
-    nldas_st = next(f for f in st["feeds"] if f["feedId"] == "nldas_hourly")
-    assert nldas_st["batches"] == 27 + 6
-    assert st["now"] == base_slot + 5 * 3_600_000 + 3_600_000
-
-    # Spatial and USDM history stay populated from test-data until live spatial/USDM are crawled.
-    sp = http.get("/api/spatial").json()
-    assert len(sp["cells"]) == 3258
-    hist = http.get("/api/usdm/history").json()
-    assert len(hist) == 27
-
-    demo.clear_cache()
-    alerts._INITIALIZED.clear()
-
-
-@pytest.mark.skipif(
-    not (_has_parquet() and (_TEST_DATA_ISOLATED / "OUTLIER" / "incident" / "serving").is_dir()),
-    reason="requires pandas/pyarrow and test-data OUTLIER fixture",
-)
-def test_outlier_anchor_date_shifts_all_endpoints_to_march_2020(tmp_path, monkeypatch):
-    from datetime import datetime, timezone
-
-    monkeypatch.setattr(settings, "BASE_DIR", tmp_path)
-    monkeypatch.setattr(settings, "LOCAL_DATA_DIR", "data_lake")
-    monkeypatch.setattr(settings, "METADATA_DIR", "metadata")
-    monkeypatch.setattr(settings, "MONITOR_DEMO_DIR", str(_TEST_DATA_ISOLATED))
-    monkeypatch.setattr(settings, "MONITOR_DEMO_FALLBACK", "OUTLIER")
-    monkeypatch.setattr(settings, "MONITOR_DEMO_MODE", "merge")
-    monkeypatch.setattr(settings, "MONITOR_DEMO_ANCHOR_DATE", "2020-03")
-    demo.clear_cache()
-    alerts._INITIALIZED.clear()
 
     app = FastAPI()
     app.include_router(monitor_router())
     http = TestClient(app, headers={"X-API-Key": "test-only-admin"})
 
-    expected_latest = int(datetime(2020, 3, 31, tzinfo=timezone.utc).timestamp() * 1000)
-    expected_prev = int(datetime(2020, 3, 24, tzinfo=timezone.utc).timestamp() * 1000)
-    expected_first = int(datetime(2019, 10, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    before = http.get("/api/batches?feedId=nldas_hourly").json()
+    assert len(before) == 6
+    assert all(batch["source"] == "live" for batch in before)
 
-    st = http.get("/api/status").json()
-    assert st["now"] == expected_latest + 3_600_000
-    assert all(f["latestSlot"] == expected_latest for f in st["feeds"])
+    injected = http.post(
+        "/api/incidents/inject",
+        json={"feedId": "nldas_hourly", "featureId": "soilm", "type": "OUTLIER"},
+    )
+    assert injected.status_code == 200
+    assert injected.json()["alerts"] >= 1
 
-    batches = http.get("/api/batches?feedId=nldas_hourly").json()
-    assert len(batches) == 27
-    assert batches[0]["slot"] == expected_first
-    assert batches[-1]["slot"] == expected_latest
-    assert batches[-1]["id"].endswith("20200331")
+    merged = http.get("/api/batches?feedId=nldas_hourly").json()
+    sources = {batch["source"] for batch in merged}
+    assert {"live", "synthetic"} <= sources
+    assert merged[-1]["feedId"] == "nldas_hourly"
 
-    # Query window filtering operates in shifted coordinates.
-    window = http.get(
-        f"/api/batches?feedId=nldas_hourly&from={expected_prev}&to={expected_latest}"
-    ).json()
-    assert [b["slot"] for b in window] == [expected_prev, expected_latest]
+    outlier_features = {
+        item["featureId"] for item in http.get("/api/outliers?feedId=nldas_hourly").json()
+    }
+    assert "soilm" in outlier_features
 
-    outliers = http.get("/api/outliers?feedId=nldas_hourly").json()
-    by_feat = {o["featureId"]: o for o in outliers}
-    assert by_feat["snod"]["slot"] == expected_prev
-    assert by_feat["soilm"]["slot"] == expected_latest
+    merged_alerts = http.get("/api/alerts").json()
+    assert any(
+        a["type"] == "OUTLIER" and a["featureId"] == "soilm" and a.get("source") == "synthetic"
+        for a in merged_alerts
+    )
 
-    alert_list = http.get("/api/alerts").json()
-    snod_alert = next(a for a in alert_list if a["featureId"] == "snod")
-    soilm_alert = next(a for a in alert_list if a["featureId"] == "soilm")
-    assert snod_alert["slot"] == expected_prev
-    assert snod_alert["batchIds"] == ["B-OUTLIER-nldas_hourly-20200324"]
-    assert soilm_alert["slot"] == expected_latest
-    assert soilm_alert["batchIds"] == ["B-OUTLIER-nldas_hourly-20200331"]
-
-    sp = http.get("/api/spatial").json()
-    assert sp["at"] == expected_latest
-    assert sp["usdmSlot"] == expected_latest
-
-    hist = http.get("/api/usdm/history").json()
-    assert hist[0]["weekDate"] == "2019-10-01"
-    assert hist[-1]["weekDate"] == "2020-03-31"
-    assert hist[-1]["slot"] == expected_latest
-
-    outlook = http.get("/api/regions/NW/outlook").json()
-    assert outlook["at"] == expected_latest
-
-    demo.clear_cache()
+    inject.clear_cache()
     alerts._INITIALIZED.clear()
+
+
+@pytest.mark.skipif(not _has_parquet(), reason="pandas/pyarrow required for Parquet serving E2E")
+def test_incidents_explicit_slot_overrides_live_batch(tmp_path, monkeypatch):
+    import pandas as pd
+
+    from climate_platform.modules.monitor import rules
+    from climate_platform.serving.feeds import build_feed_tables
+
+    monkeypatch.setattr(settings, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(settings, "LOCAL_DATA_DIR", "data_lake")
+    monkeypatch.setattr(settings, "METADATA_DIR", "metadata")
+    alerts._INITIALIZED.clear()
+    inject.clear_cache()
+
+    grid = pd.DataFrame(
+        [
+            {
+                "cell_id": "C6",
+                "lon": -122.25,
+                "lat": 48.75,
+                "region": "NW",
+                "dir": "W",
+                "state": "Washington",
+            }
+        ]
+    )
+    base_slot = 1780000000000
+    rows = [
+        {
+            "slot": base_slot + idx * 3_600_000,
+            "feature_id": "tsoil",
+            "cell_id": "C6",
+            "value": 290.0 + (idx % 2) * 0.5,
+        }
+        for idx in range(6)
+    ]
+    serving_dir = tmp_path / "data_lake" / "serving"
+    build_feed_tables("nldas_hourly", pd.DataFrame(rows), grid, serving_dir)
+    rules.scan(root=serving_dir, feeds=["nldas_hourly"])
+
+    app = FastAPI()
+    app.include_router(monitor_router())
+    http = TestClient(app, headers={"X-API-Key": "test-only-admin"})
+
+    target = base_slot + 2 * 3_600_000
+    injected = http.post(
+        "/api/incidents/inject",
+        json={"feedId": "nldas_hourly", "featureId": "soilm", "type": "OUTLIER", "slot": target},
+    )
+    assert injected.status_code == 200
+    assert injected.json()["active"][0]["slot"] == target
+
+    merged = http.get(f"/api/batches?feedId=nldas_hourly&from={target}&to={target}").json()
+    assert len(merged) == 1
+    batch = merged[0]
+    # The dashboard injects on the "next" slot, which usually already has a real batch;
+    # the synthetic fault must replace that live row so the arrival shows the fault.
+    assert batch["source"] == "synthetic"
+    assert batch["slot"] == target
+    assert any(flag["type"] == "OUTLIER" for flag in batch["flags"])
+
+    inject.clear_cache()
+    alerts._INITIALIZED.clear()
+
+
+def test_incidents_inject_rejects_bad_slot(client):
+    for bad in [True, 1.5, "123", 0, -5]:
+        resp = client.post(
+            "/api/incidents/inject",
+            json={"feedId": "nldas_hourly", "featureId": "soilm", "type": "OUTLIER", "slot": bad},
+        )
+        assert resp.status_code == 400
+    assert client.get("/api/incidents").json()["activeList"] == []
 
 
 def test_serve_monitor_ui_auto_binds_default_api():

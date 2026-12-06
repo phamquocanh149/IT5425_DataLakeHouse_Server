@@ -43,21 +43,17 @@ ADMIN_API_KEY=<admin-key>
 ENABLE_MONITOR=true
 # Local demo: false | Deploy mạng ngoài: true
 MONITOR_AUTH_REQUIRED=false
-# Mặc định dùng OUTLIER kết hợp dữ liệu crawl thật (merge); đặt MONITOR_DEMO_FALLBACK= rỗng nếu chỉ chạy dữ liệu thật
-MONITOR_DEMO_FALLBACK=OUTLIER
-MONITOR_DEMO_MODE=merge
-# Dịch mốc cuối của test-data OUTLIER về cuối tháng 3/2020 (để trống nếu giữ nguyên năm 2023)
-MONITOR_DEMO_ANCHOR_DATE=2020-03-31
+# Chèn sự cố (/api/incidents/inject) sinh dữ liệu bất thường từ lô thật gần nhất,
+# phát hiện và phục vụ như overlay trong bộ nhớ; không cần thư mục fixture.
 ```
 
-### 2.2. Thư mục `test-data/` (Tùy chọn — dùng cho fallback `OUTLIER`)
+### 2.2. Thư mục `test-data/` — không còn cần cho Monitor
 
-`test-data/` (~155 MB) không commit lên Git.
-
-- **Nếu muốn hiển thị sẵn bộ dữ liệu `OUTLIER` khi chưa crawl dữ liệu thật:** copy thư mục `test-data/` vào ngay thư mục gốc repo (`./test-data/`). Tối thiểu cần 2 nhánh:
-  - `test-data/artifacts/isolated/OUTLIER/incident/serving/` (catalog, feeds, nldas, usdm)
-  - `test-data/artifacts/source/grid_catalog.json` (tọa độ `lon`/`lat`/`state` cho bản đồ)
-- **Nếu không có `test-data/`:** server vẫn khởi động bình thường (không lỗi) và đợi dữ liệu crawl thật được ghi vào volume `serving` (`/storage/data_lake/serving`).
+Tính năng chèn sự cố không dùng fixture dựng sẵn nữa. Nút **⚡ Chèn sự cố** trên
+`monitor-ui` gọi `/api/incidents/inject` để backend tự sinh dữ liệu bất thường cho một
+feature và tự phát hiện. Chỉ cần dữ liệu crawl thật trong volume `serving`
+(`/storage/data_lake/serving`); nếu chưa có, server vẫn chạy bình thường và chèn sự cố
+được trên lô tổng hợp từ catalog.
 
 ### 2.3. Checkpoint Random Forest dự báo hạn hán (`models/drought_rf/model_checkpoint.joblib`)
 
@@ -127,12 +123,10 @@ Mở trình duyệt trực tiếp tại:
 http://127.0.0.1:8765
 ```
 
-- `monitor-ui` chỉ còn **1 bản duy nhất kết nối API** (đã gỡ bỏ chế độ mock/giả lập cũ), mặc định nối thẳng tới `http://127.0.0.1:8000` (góc trên hiện `API · TEST-DATA` hoặc `API · MERGE`). Muốn trỏ tới server khác dùng `--api http://<host>:<port>` hoặc `?api=...`.
-- Với `MONITOR_DEMO_FALLBACK=OUTLIER` và `MONITOR_DEMO_MODE=merge` (mặc định trong `compose.yaml`):
-  - Lúc chưa có dữ liệu crawl thật: `/api/*` trả toàn bộ bộ `OUTLIER` từ `./test-data/`.
-  - Khi crawl thêm dữ liệu thật vào `data_lake/serving`: `/api/*` **giữ nguyên `test-data`** và **tự nối thêm** các lô crawl thật (`batches`, `outliers`, `alerts`, `spatial`, `status`) — đồng thời SSE tự gửi sự kiện cập nhật để trình duyệt nạp dữ liệu mới mà không cần đổi URL.
-  - Trên **Feature monitor**, mỗi nguồn chưa crawl vẫn giữ hiển thị `test-data` bình thường (không báo mất lô giả), nguồn đã crawl hiện nhãn `test+crawl`, và trong chi tiết feature có tùy chọn **Toàn bộ (gộp)** để xem liền mạch cả `test-data` lẫn dữ liệu crawl.
-  - Nếu muốn tắt `test-data` ngay khi có dữ liệu crawl thật, đặt `MONITOR_DEMO_MODE=fallback` (hoặc bỏ trống `MONITOR_DEMO_FALLBACK=`).
+- `monitor-ui` chỉ còn **1 bản duy nhất kết nối API** (đã gỡ bỏ chế độ mock/giả lập cũ), mặc định nối thẳng tới `http://127.0.0.1:8000`. Muốn trỏ tới server khác dùng `--api http://<host>:<port>` hoặc `?api=...`.
+- Nút **⚡ Chèn sự cố** gọi `GET /api/incidents` để lấy danh sách `feed → feature` và loại bất thường, rồi `POST /api/incidents/inject {feedId, featureId, type}`. Backend sinh lô bất thường từ lô thật gần nhất, phát hiện bằng `rules.py`, và trả overlay qua `/api/batches|outliers|alerts` (lô chèn có `source="synthetic"`, lô thật `source="live"`).
+- Trong lúc chờ API chèn trả kết quả, đồng hồ mô phỏng trên `monitor-ui` tạm dừng, xong mới chạy tiếp.
+- Dữ liệu crawl thật trong `data_lake/serving` luôn được giữ và nối cùng dữ liệu chèn; `POST /api/incidents/clear` gỡ một (`id`) hoặc toàn bộ sự cố.
 - **Xem thêm feature trên Feature monitor:** mặc định panel tick sẵn `apcp`, `soilm`, `percFlow7day`, `pna`, `enso28`, `d2plus`. Để xem thêm `ssrun`, `snod` (có `OUTLIER`) hoặc `enso84`, bấm **＋ Chọn** trên Feature monitor và tick feature tương ứng.
 
 ### Cách B: Mở trực tiếp `monitor-ui` không cần gõ `?api=...`
@@ -156,7 +150,6 @@ App.createDataSource = function () {
 2. **CORS:** Mặc định `MONITOR_CORS_ORIGIN_REGEX` chỉ cho `localhost` và `127.0.0.1`. Nếu FE host ở domain khác, thêm domain FE vào biến `MONITOR_CORS_ORIGIN_REGEX` (và truyền biến đó vào `environment` của service `api` trong `compose.yaml`).
 3. **Bảo mật:** Trên mạng ngoài, đặt trong `.env`:
    - `MONITOR_AUTH_REQUIRED=true`
-   - `MONITOR_DEMO_FALLBACK=` (để rỗng nếu chỉ phục vụ dữ liệu thật)
 
 ---
 

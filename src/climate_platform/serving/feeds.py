@@ -14,10 +14,11 @@ expanding mean/std of *prior* slots (the current slot is never used to normalise
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 from climate_platform.serving.parquet_io import _require_pandas, write_frame
-from climate_platform.serving.paths import feed_path
+from climate_platform.serving.paths import feed_path, serving_root
 
 FEED_DATASETS = {
     "usdm_weekly": "usdm",
@@ -26,6 +27,11 @@ FEED_DATASETS = {
     "noaa_tele": "noaa",
     "noaa_enso": "noaa",
 }
+
+# NOAA teleconnection/ENSO are global indices carried on one synthetic cell, so they have no
+# region split (the dashboard shows "–" for their regional coverage). Every other feed is
+# aggregated per NOAA climate region.
+GLOBAL_FEEDS = frozenset({"noaa_tele", "noaa_enso"})
 
 SLOT_COLUMNS = [
     "batch_id",
@@ -169,7 +175,45 @@ def _all_zone(observations, features):
     return frame[ZONE_COLUMNS]
 
 
-def _slots_frame(feed_id, observations, slots):
+def _expected_cells_by_region(grid):
+    """Map each NOAA region to the number of reference cells it contains.
+
+    ``expected`` coverage is measured in cells (not feature rows) so it matches the dashboard
+    contract: ``regionRows[region] = [received_cells, expected_cells]``. Cells with no region
+    mapping are bucketed as ``UNMAPPED``; the monitor API filters that key out.
+    """
+    _require_pandas()
+    if grid is None or "region" not in getattr(grid, "columns", []):
+        return {}
+    cells = grid.loc[:, ["cell_id", "region"]].drop_duplicates()
+    regions = cells["region"].fillna("UNMAPPED").astype(str)
+    return {str(region): int(count) for region, count in regions.value_counts().items()}
+
+
+def _region_rows_by_slot(valid, expected_by_region):
+    """Build ``{slot: json({region: [received, expected]})}`` for region-split feeds."""
+    _require_pandas()
+    if not expected_by_region or valid.empty:
+        return {}
+    cells = valid.loc[:, ["slot", "cell_id", "region"]].drop_duplicates(subset=["slot", "cell_id"])
+    cells = cells.assign(region=cells["region"].fillna("UNMAPPED").astype(str))
+    grouped = cells.groupby(["slot", "region"])["cell_id"].nunique()
+    per_slot: dict[int, dict[str, int]] = {}
+    for (slot, region), count in grouped.items():
+        per_slot.setdefault(slot, {})[str(region)] = int(count)
+    return {
+        slot: json.dumps(
+            {
+                region: [got.get(region, 0), expected]
+                for region, expected in expected_by_region.items()
+            },
+            sort_keys=True,
+        )
+        for slot, got in per_slot.items()
+    }
+
+
+def _slots_frame(feed_id, observations, grid, slots):
     _require_pandas()
     if slots is not None:
         frame = slots.copy()
@@ -179,7 +223,24 @@ def _slots_frame(feed_id, observations, slots):
         frame["feed_id"] = feed_id
         frame["dataset_id"] = frame["dataset_id"].fillna(FEED_DATASETS.get(feed_id))
         return frame[SLOT_COLUMNS]
-    counts = observations.groupby("slot").agg(rows=("value", "count")).reset_index()
+
+    valid = observations.dropna(subset=["value"])
+    if feed_id in GLOBAL_FEEDS:
+        # Global indices: one value per feature, no spatial regions.
+        counts = valid.groupby("slot")["feature_id"].nunique().reset_index(name="rows")
+        expected_by_region: dict[str, int] = {}
+        region_rows: dict[int, str] = {}
+    else:
+        # Coverage is the share of reference cells that reported at least one value.
+        counts = (
+            valid.drop_duplicates(subset=["slot", "cell_id"])
+            .groupby("slot")["cell_id"]
+            .nunique()
+            .reset_index(name="rows")
+        )
+        expected_by_region = _expected_cells_by_region(grid)
+        region_rows = _region_rows_by_slot(valid, expected_by_region)
+
     frame = counts.copy()
     frame["batch_id"] = frame["slot"].map(lambda value: f"B{int(value)}")
     frame["feed_id"] = feed_id
@@ -187,8 +248,9 @@ def _slots_frame(feed_id, observations, slots):
     frame["started_at"] = frame["slot"]
     frame["arrived_at"] = frame["slot"]
     frame["latency_min"] = 0.0
-    frame["expected_rows"] = frame["rows"]
-    frame["region_rows"] = "{}"
+    expected_total = int(sum(expected_by_region.values()))
+    frame["expected_rows"] = expected_total if expected_total else frame["rows"]
+    frame["region_rows"] = frame["slot"].map(lambda value: region_rows.get(value, "{}"))
     frame["columns"] = json.dumps([])
     frame["checksum"] = None
     frame["duplicate"] = False
@@ -240,7 +302,15 @@ def build_feed_tables(
     if levels is not None:
         zone_frames.append(_zone_frame(frame, "level", "lv:", features))
     zones = pd.concat([z for z in zone_frames if len(z)], ignore_index=True)
-    slot_table = _slots_frame(feed_id, frame, slots)
+    slot_table = _slots_frame(feed_id, frame, grid, slots)
+
+    # Replace, don't merge: a feed rebuild recomputes every slot from Silver/Gold, so any
+    # existing table partitions are stale. Without this an incremental (seeded) build leaves
+    # orphan ``year=`` partitions behind — e.g. old ``year=1970`` dirs when a slot unit fix
+    # moves slots from seconds to epoch-ms — and ``/api/batches`` then reads both.
+    feed_dir = serving_root(output_root) / "feeds" / feed_id
+    for table in ("slots", "features", "zones"):
+        shutil.rmtree(feed_dir / table, ignore_errors=True)
 
     written = {"slots": [], "features": [], "zones": []}
     for table, data in (("slots", slot_table), ("features", features), ("zones", zones)):

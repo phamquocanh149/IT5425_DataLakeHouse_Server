@@ -185,15 +185,22 @@ def serving_grid(context: AssetExecutionContext, config: ServingConfig) -> dict:
 
 
 def _serving_feed_asset(source: str):
+    deps = [
+        AssetKey(f"{source}_silver"),
+        AssetKey(f"{source}_gold"),
+        AssetKey(CATALOG_KEY),
+        AssetKey(GRID_KEY),
+    ]
+    # NLDAS/USGS group their cells by the USDM level in force (``lv:*`` zones), which the USDM
+    # serving feed stages as ``usdm/history``. Depend on it so a cold end-to-end run builds USDM
+    # first instead of silently dropping the level zones.
+    if source in {"nldas", "usgs"}:
+        deps.append(AssetKey("serving_feeds_usdm"))
+
     @asset(
         name=f"serving_feeds_{source}",
         group_name="serving",
-        deps=[
-            AssetKey(f"{source}_silver"),
-            AssetKey(f"{source}_gold"),
-            AssetKey(CATALOG_KEY),
-            AssetKey(GRID_KEY),
-        ],
+        deps=deps,
         compute_kind="python",
         retry_policy=RetryPolicy(max_retries=2, delay=30),
         description=(

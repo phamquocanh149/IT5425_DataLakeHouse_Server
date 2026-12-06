@@ -100,19 +100,8 @@ class Settings(BaseSettings):
 
     # Monitoring dashboard API (serving layer). Opt out with ENABLE_MONITOR=false.
     ENABLE_MONITOR: bool = True
-    # Read-only directory containing fallback scenario fixtures (e.g. OUTLIER).
-    MONITOR_DEMO_DIR: str = "test-data/artifacts/isolated"
-    # Optional scenario name (e.g. "OUTLIER") served on /api/*.
-    MONITOR_DEMO_FALLBACK: str = ""
-    # How MONITOR_DEMO_FALLBACK combines with live crawled serving data:
-    # - "merge" (default): keep test-data baseline and append live crawled batches/outliers/alerts.
-    # - "fallback": serve test-data only while live serving is empty; switch fully to live once populated.
-    MONITOR_DEMO_MODE: str = "merge"
-    # Optional target anchor date ("YYYY-MM-DD" or "YYYY-MM") to shift the demo scenario's
-    # latest weekly slot to (e.g. "2020-03-31"), snapping by whole weeks to keep weekday alignment.
-    MONITOR_DEMO_ANCHOR_DATE: str = ""
     # /api/* exposes every serving dataset and mutates the alert ledger; require an API key
-    # (or a Portal session when Portal is enabled) unless explicitly disabled for a demo.
+    # unless explicitly disabled for a demo.
     MONITOR_AUTH_REQUIRED: bool = True
     MONITOR_CADENCE_SECONDS: int = Field(30, ge=1, le=3600)
     # Browser CORS for the local monitor-ui (loopback host, any port). Set empty to disable.
@@ -249,12 +238,6 @@ class Settings(BaseSettings):
     def serving_path(self) -> Path:
         """Local read-optimised serving layer for the monitoring dashboard (``/api/*``)."""
         return self.local_data_dir / "serving"
-
-    @property
-    def monitor_demo_path(self) -> Path:
-        """Read-only root containing isolated monitor demo scenarios."""
-        path = Path(self.MONITOR_DEMO_DIR)
-        return path if path.is_absolute() else self.BASE_DIR / path
 
     @property
     def warehouse_path(self) -> Path:

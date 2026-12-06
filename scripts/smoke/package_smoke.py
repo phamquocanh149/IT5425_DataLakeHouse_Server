@@ -22,7 +22,6 @@ def main():
             ENABLE_LEGACY_KEYS="False",
             COLLECTOR_API_KEY="package-only-collector",
             ADMIN_API_KEY="package-only-admin",
-            PORTAL_ENABLED="False",
         )
         import climate_platform
         from climate_platform.app import app

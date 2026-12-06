@@ -10,12 +10,18 @@ Per-source inputs (run/layer directories, not the whole medallion root):
 
 - ``noaa``  — ``silver_root/climate_daily.parquet`` + ``gold_root/climate_weekly.parquet``
 - ``usgs``  — ``gold_run`` (``grid_weekly``), ``silver_run``/``weekly_run`` for gages/stations
-- ``nldas`` — ``silver_root`` (globs ``silver_root/hourly/product=*/date=*/hour=*/data.parquet``)
+- ``nldas`` — weekly wide Gold ``gold_root/<PRODUCT>/year=*/data.parquet`` (falls back to the
+  legacy hourly ``silver_root/hourly/product=*/date=*/hour=*/data.parquet``)
 - ``usdm``  — ``usdmfinal`` CSV (rebuilt into ``usdm/history``), else the seeded history is used
+
+Every spatial feed gets ``dir:*``/``rg:*`` zones from the annotated grid and ``lv:*`` zones from
+the USDM weekly levels in ``usdm/history`` (so NLDAS/USGS/NLDAS-2 features are filterable by USDM
+drought level too, not just the USDM feed).
 """
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 from climate_platform.config import settings
@@ -139,7 +145,7 @@ def _build_source(
             )
         )
     elif source == "nldas":
-        built.update(_build_nldas(silver_root, root, grid))
+        built.update(_build_nldas(silver_root, gold_root, root, grid))
     elif source == "usdm":
         built.update(_build_usdm(usdmfinal, root, grid, log=log))
     else:
@@ -180,7 +186,9 @@ def _build_usgs(*, gold_run, silver_run, weekly_run, root, grid, log):
         frame = read_frame_glob(gold_run, columns=["grid_id", "week_date", "p7", "p14", "p28"])
         if not frame.empty:
             observations = obs.usgs_frame_observations(frame)
-            built["usgs_daily"] = build_feed_tables("usgs_daily", observations, grid, root)
+            built["usgs_daily"] = build_feed_tables(
+                "usgs_daily", observations, grid, root, levels=_levels_from_root(root)
+            )
     if silver_run and weekly_run:
         # The gage layer is best-effort: a station-side problem must not undo a good feed build.
         try:
@@ -198,16 +206,50 @@ def _build_usgs(*, gold_run, silver_run, weekly_run, root, grid, log):
     return built
 
 
-def _build_nldas(silver_root, root, grid):
+def _build_nldas(silver_root, gold_root, root, grid):
     from climate_platform.serving import observations as obs
     from climate_platform.serving.feeds import build_feed_tables
 
     built = {}
+    levels = _levels_from_root(root)
+    # Prefer the current weekly wide Gold (``gold/<PRODUCT>/year=*``); fall back to the legacy
+    # hourly Silver tree only when no weekly product exists.
+    if gold_root:
+        frame = obs.nldas_weekly_observations(gold_root)
+        if not frame.empty:
+            built["nldas_hourly"] = build_feed_tables(
+                "nldas_hourly", frame, grid, root, levels=levels
+            )
+            return built
     if silver_root:
         frame = obs.nldas_hourly_observations(silver_root)
         if not frame.empty:
-            built["nldas_hourly"] = build_feed_tables("nldas_hourly", frame, grid, root)
+            built["nldas_hourly"] = build_feed_tables(
+                "nldas_hourly", frame, grid, root, levels=levels
+            )
     return built
+
+
+def _usdm_history_source(usdmfinal) -> bool:
+    """Whether ``usdmfinal`` carries weekly ``time,grid,drought`` rows, not only a grid reference.
+
+    The products tree (``week_date=*/build=*/*.csv``) and a combined CSV both qualify; the
+    ``source/gold/data/usdmfinal.csv`` grid reference (``grid,lon,lat``) does not.
+    """
+    if not usdmfinal:
+        return False
+    path = Path(usdmfinal)
+    if path.is_dir():
+        return any(path.glob("week_date=*"))
+    if not path.is_file():
+        return False
+    try:
+        with path.open(encoding="utf-8") as handle:
+            header = handle.readline()
+    except OSError:
+        return False
+    columns = {name.strip() for name in header.split(",")}
+    return {"time", "grid", "drought"} <= columns
 
 
 def _build_usdm(usdmfinal, root, grid, *, log=print):
@@ -216,9 +258,14 @@ def _build_usdm(usdmfinal, root, grid, *, log=print):
 
     history_root = Path(root) / "usdm" / "history"
     rows = obs.read_tree(history_root)
-    if not rows and usdmfinal:
+    # A versioned build is seeded from the previous version, so ``usdm/history`` is normally
+    # non-empty even on the first refresh. Rebuild from the authoritative Gold whenever it is
+    # available so a fresher medallion run replaces a stale/partial history instead of being
+    # skipped; only fall back to the seeded history when no history source is provided.
+    if _usdm_history_source(usdmfinal):
         from climate_platform.serving.usdm import build_usdm_history
 
+        shutil.rmtree(history_root, ignore_errors=True)
         build_usdm_history(usdmfinal, root, cell_order=_grid_cell_order(_grid_path(root)))
         rows = obs.read_tree(history_root)
     if not rows:
@@ -246,3 +293,19 @@ def _levels(history_rows):
     frame = pd.DataFrame(history_rows)
     frame["slot"] = _epoch_ms(frame["week_date"])
     return frame[["slot", "cell_id", "level"]]
+
+
+def _levels_from_root(root):
+    """USDM weekly levels ``(slot, cell_id, level)`` from the serving tree, or ``None``.
+
+    Every spatial feed groups its cells by the USDM level they sit in at each slot (``lv:*``
+    zones), so the NLDAS/USGS builds need the same weekly level vector the USDM feed carries.
+    A versioned (seeded) build already has ``usdm/history`` in its version dir; a cold build
+    without it simply produces no ``lv:*`` zones until the USDM feed is refreshed.
+    """
+    from climate_platform.serving import observations as obs
+
+    rows = obs.read_tree(Path(root) / "usdm" / "history")
+    if not rows:
+        return None
+    return _levels(rows)

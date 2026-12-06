@@ -1,8 +1,8 @@
 """Shared filesystem helpers.
 
 Path containment and archive-member splitting are pure, security-sensitive helpers. They live
-in ``common`` so dataset plugins, the release store and the portal services share one
-implementation instead of importing each other.
+in ``common`` so dataset plugins and the monitor demo share one implementation instead of
+importing each other.
 """
 
 from pathlib import Path, PureWindowsPath

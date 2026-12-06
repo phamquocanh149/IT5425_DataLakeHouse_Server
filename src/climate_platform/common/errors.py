@@ -3,9 +3,9 @@
 Maps domain errors to HTTP responses and standardizes the ``{"detail": ...}`` payload
 while keeping full compatibility with FastAPI/Starlette ``HTTPException`` handling.
 
-``PortalError`` (status + code) is the portal domain error. It lives here, not in the
-portal module, so the data layer and the authorization module can raise it without
-importing ``modules.portal`` (the dependency direction stays downward).
+``PortalError`` (status + code) is the shared domain error used by the data layer
+(``common/fs.py``, the monitor demo served under ``/api/*``). It lives here so those
+layers can raise it without depending on a feature module.
 """
 
 from fastapi import HTTPException

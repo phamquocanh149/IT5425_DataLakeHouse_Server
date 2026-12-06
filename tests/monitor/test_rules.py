@@ -51,6 +51,34 @@ def test_healthy_slot_has_no_flags():
     assert slot_flags("nldas_hourly", _slot(), features) == []
 
 
+def test_weekly_apcp_mean_in_range_is_not_out_of_range():
+    # NLDAS serving aggregates to a weekly product where apcp is a weekly sum (~385 kg/m2 at
+    # its peak). The range must cover that, so a real weekly mean is healthy and must not
+    # paint every slot critical.
+    features = [{"feature_id": "apcp", "mean": 237.7, "z": 0.5, "null_rate": 0.0}]
+    assert "OUT_OF_RANGE" not in _types(slot_flags("nldas_hourly", _slot(), features))
+
+
+def test_out_of_range_uses_batch_mean_not_cell_extremes():
+    # A few extreme cells (vmax) with a normal field mean must not raise OUT_OF_RANGE.
+    features = [
+        {
+            "feature_id": "apcp",
+            "mean": 240.0,
+            "vmin": 0.0,
+            "vmax": 9000.0,
+            "z": 0.5,
+            "null_rate": 0.0,
+        }
+    ]
+    assert "OUT_OF_RANGE" not in _types(slot_flags("nldas_hourly", _slot(), features))
+
+
+def test_grossly_out_of_range_apcp_still_flags():
+    features = [{"feature_id": "apcp", "mean": 5000.0, "z": 0.5, "null_rate": 0.0}]
+    assert "OUT_OF_RANGE" in _types(slot_flags("nldas_hourly", _slot(), features))
+
+
 def test_outlier_flag_carries_hot_cell_location():
     import json
 
@@ -91,7 +119,7 @@ def test_outlier_flag_carries_hot_cell_location():
     assert outlier["where"]["vMin"] == 7.0
 
 
-def test_isolated_hot_cells_raise_outlier_even_when_batch_z_is_small():
+def test_isolated_hot_cells_drive_outliers_view_not_per_slot_dot():
     import json
 
     from climate_platform.modules.monitor.rules import outlier_details
@@ -124,15 +152,18 @@ def test_isolated_hot_cells_raise_outlier_even_when_batch_z_is_small():
             ]
         ),
     }
-    flags = slot_flags("nldas_hourly", _slot(), [feature])
-    outlier = next(flag for flag in flags if flag["type"] == "OUTLIER")
-    assert outlier["featureId"] == "snod"
-    assert outlier["where"]["region"] == "NW"
-    assert outlier["where"]["states"] == ["Oregon", "Washington"]
-    assert outlier["where"]["cells"] == ["C6", "D8"]
+    # Per-slot flags use the batch mean only: a lone hot cell must not paint the weekly dot.
+    assert "OUTLIER" not in _types(slot_flags("nldas_hourly", _slot(), [feature]))
+
+    # The dedicated outliers view still surfaces the isolated cluster and its location.
+    details = outlier_details(feature)
+    assert details is not None
+    assert details["featureId"] == "snod"
+    assert details["where"]["region"] == "NW"
+    assert details["where"]["states"] == ["Oregon", "Washington"]
+    assert details["where"]["cells"] == ["C6", "D8"]
 
     # Default threshold includes isolated hot-cell clusters; stricter threshold filters strictly by |z|.
-    assert outlier_details(feature) is not None
     assert outlier_details(feature, threshold=8.0) is None
 
 

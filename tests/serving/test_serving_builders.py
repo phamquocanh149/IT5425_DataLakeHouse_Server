@@ -104,6 +104,33 @@ def test_feeds_aggregate_features_zones_and_leak_safe_z(tmp_path):
     assert all_slot["sd"] == pytest.approx(pd.Series([1.0, 2.0, 4.0]).std())
 
 
+def test_feeds_build_level_zones_when_levels_given(tmp_path):
+    import pandas as pd
+
+    grid = annotate_grid(_grid_frame(pd))[["cell_id", "region", "dir"]]
+    observations = pd.DataFrame(
+        {
+            "slot": [1000, 1000, 1000, 1000],
+            "feature_id": ["soilm"] * 4,
+            "cell_id": ["C0", "C1", "C2", "C3"],
+            "value": [10.0, 20.0, 30.0, 40.0],
+        }
+    )
+    levels = pd.DataFrame(
+        {
+            "slot": [1000, 1000, 1000, 1000],
+            "cell_id": ["C0", "C1", "C2", "C3"],
+            "level": [0, 0, 3, 3],
+        }
+    )
+    build_feed_tables("nldas_hourly", observations, grid, tmp_path, levels=levels)
+
+    zones = parquet_io.read_rows_glob(tmp_path / "feeds" / "nldas_hourly" / "zones")
+    by_zone = {row["zone_id"]: row["value"] for row in zones if row["slot"] == 1000}
+    assert by_zone["lv:0"] == pytest.approx((10.0 + 20.0) / 2)
+    assert by_zone["lv:3"] == pytest.approx((30.0 + 40.0) / 2)
+
+
 def test_feeds_attach_hot_cells(tmp_path):
     import json
 
@@ -125,3 +152,56 @@ def test_feeds_attach_hot_cells(tmp_path):
     assert [cell["id"] for cell in cells] == ["C0"]
     assert cells[0]["region"] == "W"
     assert cells[0]["v"] == 100.0
+
+
+def test_slots_track_region_coverage(tmp_path):
+    import json
+
+    import pandas as pd
+
+    grid = annotate_grid(_grid_frame(pd))[["cell_id", "region", "dir"]]
+    observations = pd.DataFrame(
+        {
+            "slot": [1000, 1000, 1000, 1000, 2000, 2000, 2000, 2000],
+            "feature_id": ["soilm"] * 8,
+            "cell_id": ["C0", "C1", "C2", "C3"] * 2,
+            "value": [1.0, 2.0, None, 4.0, 2.0, 4.0, 6.0, 8.0],
+        }
+    )
+    build_feed_tables("nldas_hourly", observations, grid, tmp_path)
+
+    slots = {
+        row["slot"]: row
+        for row in parquet_io.read_rows_glob(tmp_path / "feeds" / "nldas_hourly" / "slots")
+    }
+    # Coverage is cell-based: slot 1000 is missing C2, so 3/4 cells reported.
+    assert slots[1000]["rows"] == 3
+    assert slots[1000]["expected_rows"] == 4
+    assert slots[2000]["rows"] == 4
+
+    region_c2 = grid.set_index("cell_id").loc["C2", "region"]
+    first = json.loads(slots[1000]["region_rows"])
+    second = json.loads(slots[2000]["region_rows"])
+    assert first[region_c2] == [0, 1]
+    assert second[region_c2] == [1, 1]
+    assert sum(expected for _got, expected in first.values()) == 4
+
+
+def test_global_feeds_have_no_region_rows(tmp_path):
+    import pandas as pd
+
+    grid = annotate_grid(_grid_frame(pd))[["cell_id", "region"]]
+    observations = pd.DataFrame(
+        {
+            "slot": [1000, 1000, 1000],
+            "feature_id": ["pna", "nao", "ao"],
+            "cell_id": ["CONUS"] * 3,
+            "value": [1.0, 2.0, 3.0],
+        }
+    )
+    build_feed_tables("noaa_tele", observations, grid, tmp_path)
+
+    slots = parquet_io.read_rows_glob(tmp_path / "feeds" / "noaa_tele" / "slots")
+    assert slots[0]["rows"] == 3
+    assert slots[0]["expected_rows"] == 3
+    assert slots[0]["region_rows"] == "{}"

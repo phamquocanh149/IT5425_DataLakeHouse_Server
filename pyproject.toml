@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "climate-platform"
 version = "0.1.0"
-description = "Climate Data Lake platform: ingestion server, USDM processing and data portal."
+description = "Climate Data Lake platform: ingestion server and USDM processing."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Proprietary" }

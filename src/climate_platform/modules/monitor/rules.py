@@ -121,17 +121,22 @@ def outlier_details(
     *,
     threshold: float = OUTLIER_Z,
     min_hot_cells: int = ISOLATED_OUTLIER_MIN_CELLS,
+    isolated: bool = True,
 ) -> dict | None:
     """Evaluate one serving feature row for batch-mean or isolated-cluster outliers.
 
     Triggers when ``|z| > threshold`` (coherent batch shift) or when precomputed per-cell
     ``hot_cells`` (built at ``HOT_CELL_Z = 4.0``) meet ``min_hot_cells`` while ``threshold``
     is at or below ``OUTLIER_Z``.
+
+    ``isolated=False`` disables the per-cell branch. The per-slot dashboard dot uses this so a
+    lone hot cell (routine for a 3000-cell field) does not paint every week; the dedicated
+    outliers view keeps the isolated-cluster detection.
     """
     z = _number(feature_row.get("z"))
     cells = parse_hot_cells(feature_row)
     batch_hit = z is not None and abs(z) > threshold
-    isolated_hit = threshold <= OUTLIER_Z and len(cells) >= max(1, int(min_hot_cells))
+    isolated_hit = isolated and threshold <= OUTLIER_Z and len(cells) >= max(1, int(min_hot_cells))
     if not batch_hit and not isolated_hit:
         return None
     return {
@@ -190,17 +195,25 @@ def slot_flags(feed_id, slot_row, feature_rows, *, catalog_data=None) -> list[di
     if latency is not None and latency > feed.get("latencyMin", 0) + feed.get("slaMin", 0) / 2:
         flags.append({"type": "LATE_BATCH"})
 
+    # Coverage thresholds are relative to the feed's normal coverage. A station-based feed
+    # (USGS) only ever reports ~70% of the reference grid and some regions fewer still, so an
+    # absolute 0.9/0.5 would flag every batch; the catalog declares that baseline.
+    baseline_completeness = _number(feed.get("baselineCompleteness"))
+    if baseline_completeness is None:
+        baseline_completeness = 1.0
+
     rows = _number(slot_row.get("rows"))
     expected = _number(slot_row.get("expected_rows"))
-    if rows is not None and expected and rows / expected < LOW_COMPLETENESS:
+    if rows is not None and expected and rows / expected < LOW_COMPLETENESS * baseline_completeness:
         flags.append({"type": "LOW_COMPLETENESS"})
 
     if slot_row.get("duplicate"):
         flags.append({"type": "DUPLICATE_BATCH"})
 
+    region_floor = REGION_OUTAGE * baseline_completeness
     for region, pair in _json(slot_row.get("region_rows"), {}).items():
         if isinstance(pair, (list, tuple)) and len(pair) >= 2 and pair[1]:
-            if pair[0] / pair[1] < REGION_OUTAGE:
+            if pair[0] / pair[1] < region_floor:
                 flags.append({"type": "REGION_OUTAGE", "region": region})
 
     baseline_null = feed.get("baselineNull", 0.0)
@@ -212,12 +225,14 @@ def slot_flags(feed_id, slot_row, feature_rows, *, catalog_data=None) -> list[di
             flags.append({"type": "NULL_SPIKE", "featureId": feature_id})
         if spec and spec.get("range"):
             low, high = spec["range"]
-            for key in ("mean", "vmin", "vmax"):
-                value = _number(feature.get(key))
-                if value is not None and (value < low or value > high):
-                    flags.append({"type": "OUT_OF_RANGE", "featureId": feature_id})
-                    break
-        outlier = outlier_details(feature)
+            # Compare the batch mean (the served aggregate) only. ``vmin``/``vmax`` are
+            # per-cell extremes of the whole field: a few extreme cells are expected and are
+            # not comparable to a field-level physical range, so using them paints a whole
+            # week red for a single hot cell.
+            mean = _number(feature.get("mean"))
+            if mean is not None and (mean < low or mean > high):
+                flags.append({"type": "OUT_OF_RANGE", "featureId": feature_id})
+        outlier = outlier_details(feature, isolated=False)
         if outlier is not None:
             flag = {"type": "OUTLIER", "featureId": feature_id}
             if outlier["where"] is not None:
@@ -298,19 +313,33 @@ def _available(base) -> set[str]:
 
 
 def _scan_feed(base, feed, alerts, *, catalog_data=None) -> int:
+    """Read one feed's serving tables, then detect on the in-memory rows."""
     feed_id = feed["id"]
     feed_dir = Path(base) / "feeds" / feed_id
-    slots = sorted(_read(feed_dir, "slots"), key=lambda row: row.get("slot") or 0)
+    slots = _read(feed_dir, "slots")
     if not slots:
         return 0
     features_by_slot: dict[int, list[dict]] = {}
     for feature in _read(feed_dir, "features"):
         features_by_slot.setdefault(feature.get("slot"), []).append(feature)
+    return scan_feed_rows(feed, slots, features_by_slot, alerts, catalog_data=catalog_data)
 
+
+def scan_feed_rows(feed, slots, features_by_slot, alerts, *, catalog_data=None) -> int:
+    """Run the feed-level detection rules over in-memory serving rows.
+
+    ``slots`` are ``slots`` parquet rows and ``features_by_slot`` maps ``slot -> [feature
+    row, ...]``. This lets synthetic injections be detected without writing a Parquet tree,
+    while still reusing the exact same rules as :func:`scan`.
+    """
+    slots = sorted(slots, key=lambda row: row.get("slot") or 0)
+    if not slots:
+        return 0
     cadence = _cadence_ms(feed)
     window = max(cadence * 2, 1)
     severity_default = SEVERITY
     count = 0
+    feed_id = feed["id"]
 
     for index, slot_row in enumerate(slots):
         slot = slot_row.get("slot")

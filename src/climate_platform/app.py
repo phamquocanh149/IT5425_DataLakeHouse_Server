@@ -83,20 +83,11 @@ if settings.ENABLE_MONITOR and settings.MONITOR_CORS_ORIGIN_REGEX:
     )
 register_exception_handlers(app)
 
-# Portal is opt-in; existing collectors and deployment defaults remain unchanged.
-from climate_platform.modules.portal.config import PortalConfig  # noqa: E402
-
-portal_config = PortalConfig()
-if portal_config.enabled:
-    from climate_platform.modules.portal.module import install_portal
-
-    install_portal(app, portal_config)
-
 app.include_router(build_system_module())
 app.include_router(build_ingestion_module())
 
 # Monitoring dashboard contract under /api/* (serving layer + alert ledger). Opt out with
-# ENABLE_MONITOR=false. Portal stays isolated under /api/portal/v1.
+# ENABLE_MONITOR=false.
 if settings.ENABLE_MONITOR:
     from climate_platform.modules.monitor.module import build_monitor_module
 

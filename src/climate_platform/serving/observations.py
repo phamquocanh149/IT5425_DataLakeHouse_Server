@@ -26,7 +26,13 @@ NOAA_ENSO_FEATURES = ("enso", "enso14", "enso28", "enso84")
 
 def _epoch_ms(series):
     pd = _require_pandas()
-    return (pd.to_datetime(series, utc=True).astype("int64") // 1_000_000).astype("int64")
+    # ``astype("int64")`` on a datetime series is in the dtype's own unit, not always
+    # nanoseconds (pandas >= 2 can resolve to us/ms/s), so normalise to ns explicitly
+    # before dividing. Otherwise the slot lands 1000x too small (~1970) and the
+    # dashboard cannot align the batch with its scheduled slot.
+    stamp = pd.to_datetime(series, utc=True)
+    naive_utc = stamp.dt.tz_convert("UTC").dt.tz_localize(None)
+    return naive_utc.astype("datetime64[ns]").astype("int64") // 1_000_000
 
 
 def _long(frame, value_columns, *, slot_column="slot", cell_column="cell_id"):
@@ -70,6 +76,47 @@ def nldas_hourly_observations(
         frame = frame.merge(extra[shared], on="grid_id", how="outer")
     frame = frame.rename(columns={"grid_id": "cell_id"})
     return _long(frame, [name for name in NLDAS_FEATURES if name in frame.columns])
+
+
+def nldas_weekly_observations(
+    gold_root: str | Path, *, start: str | None = None, end: str | None = None
+):
+    """Read the weekly NLDAS Gold products into long form.
+
+    The current NLDAS medallion aggregates each week into a wide
+    ``gold/<PRODUCT>/year=*/data.parquet`` table (one row per ``(grid_id, week_date)``), so the
+    serving layer no longer has the legacy hourly ``silver/hourly/product=/date=/hour=`` tree to
+    read. This joins the FORA (``apcp``/``pevap``) and NOAH (10 variables) weekly products and
+    reshapes them to the ``(slot, feature_id, cell_id, value)`` contract the shared feed
+    aggregator expects.
+    """
+    pd = _require_pandas()
+    base = Path(gold_root)
+    merged = None
+    for product in ("FORA", "NOAH"):
+        frames = [
+            pd.read_parquet(path) for path in sorted(base.glob(f"{product}/year=*/data.parquet"))
+        ]
+        if not frames:
+            continue
+        product_frame = pd.concat(frames, ignore_index=True)
+        if start is not None or end is not None:
+            week = pd.to_datetime(product_frame["week_date"])
+            if start is not None:
+                product_frame = product_frame[week >= pd.Timestamp(start)]
+            if end is not None:
+                product_frame = product_frame[week <= pd.Timestamp(end)]
+        columns = [name for name in NLDAS_FEATURES if name in product_frame.columns]
+        product_frame = product_frame[["grid_id", "week_date", *columns]]
+        if merged is None:
+            merged = product_frame
+        else:
+            merged = merged.merge(product_frame, on=["grid_id", "week_date"], how="outer")
+    if merged is None or merged.empty:
+        return pd.DataFrame(columns=["slot", "feature_id", "cell_id", "value"])
+    merged = merged.rename(columns={"grid_id": "cell_id"})
+    merged["slot"] = _epoch_ms(merged["week_date"])
+    return _long(merged, [name for name in NLDAS_FEATURES if name in merged.columns])
 
 
 def usdm_observations(history_rows):

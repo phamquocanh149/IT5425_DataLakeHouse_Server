@@ -13,13 +13,17 @@ from __future__ import annotations
 import json
 import math
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from climate_platform.medallion.io import read_json
 from climate_platform.modules.monitor import rules
 from climate_platform.serving import paths as serving_paths
-from climate_platform.serving.catalog import default_catalog, feeds as catalog_feeds
+from climate_platform.serving.catalog import (
+    catalog_checksum,
+    default_catalog,
+    feeds as catalog_feeds,
+)
 from climate_platform.serving.parquet_io import read_rows, read_rows_glob
 
 _CADENCE_SECONDS = {"hourly": 3600, "daily": 86400, "weekly": 604800}
@@ -47,12 +51,35 @@ def _cadence_seconds(feed) -> int:
     return int(feed.get("cadenceSeconds") or _CADENCE_SECONDS.get(feed.get("cadence"), 0))
 
 
+# Static catalog fields owned by ``serving/catalog.py`` (the documented single source). A
+# serving snapshot written by an older build carries a stale copy of these; the dashboard API
+# must not keep serving old ranges/cadence after a deploy, so it overlays them from code.
+_CATALOG_CODE_FIELDS = (
+    "catalog_version",
+    "datasets",
+    "regions",
+    "levels",
+    "zones",
+    "directions",
+    "units",
+    "baseline_window",
+    "grid",
+)
+
+
 def catalog(root=None) -> dict:
     root = _frozen_root(root)
     path = serving_paths.catalog_path("v1", root=root)
-    if Path(path).exists():
-        return read_json(path)
-    return default_catalog()
+    base = default_catalog()
+    if not Path(path).exists():
+        return base
+    stored = read_json(path)
+    for key in _CATALOG_CODE_FIELDS:
+        stored[key] = base[key]
+    stored["checksum"] = catalog_checksum(
+        {key: value for key, value in stored.items() if key != "checksum"}
+    )
+    return stored
 
 
 def _feed_rows(feed_id, table, root=None):
@@ -405,9 +432,86 @@ def _enrich_cell(row: dict, grid_meta: dict[str, dict]) -> dict:
     return merged
 
 
+def _usdm_week_dates(rows) -> list[str]:
+    """Sorted distinct USDM issue weeks (``YYYY-MM-DD``) present in the history rows."""
+    return sorted({str(row["week_date"]) for row in rows if row.get("week_date")})
+
+
+def _select_usdm_week(weeks: list[str], at_ms) -> str | None:
+    """USDM issue week to display for ``at_ms``: latest on or before it, else the earliest."""
+    if not weeks:
+        return None
+    if at_ms is None:
+        return weeks[-1]
+    day = datetime.fromtimestamp(int(at_ms) / 1000.0, tz=timezone.utc).date().isoformat()
+    candidates = [week for week in weeks if week <= day]
+    return candidates[-1] if candidates else weeks[0]
+
+
+def _grid_cells_from_usdm(root, at_ms=None):
+    """Synthesize drought-level cells from the serving grid + USDM weekly history.
+
+    ``/api/spatial`` normally reads the optional ``nldas/hourly`` cells table, which carries
+    per-cell soil moisture/coverage from the legacy hourly Silver build. A versioned serving
+    tree refreshed from the weekly Gold products has no such table, so the ``mức hạn`` map would
+    render empty. The grid reference and the USDM weekly history are always present, so fall
+    back to those. Returns ``(week, cells)`` with cells shaped like the serving cells rows.
+    """
+    base = _root(root)
+    grid_path = base / "grid" / "reference.parquet"
+    if not grid_path.is_file():
+        return None, []
+    grid_rows = read_rows(grid_path)
+    history = read_rows_glob(base / "usdm" / "history")
+    if not grid_rows or not history:
+        return None, []
+    weeks = _usdm_week_dates(history)
+    week = _select_usdm_week(weeks, at_ms)
+    if week is None:
+        return None, []
+    index = weeks.index(week)
+    previous_week = weeks[index - 1] if index > 0 else None
+
+    def levels_for(week_date):
+        if week_date is None:
+            return {}
+        return {
+            str(row["cell_id"]): row.get("level")
+            for row in history
+            if str(row.get("week_date")) == week_date
+        }
+
+    current = levels_for(week)
+    previous = levels_for(previous_week)
+    cells = []
+    for row in grid_rows:
+        cid = row.get("cell_id")
+        if cid is None or str(cid) not in current:
+            continue
+        cells.append(
+            {
+                "cell_id": str(cid),
+                "lon": row.get("lon"),
+                "lat": row.get("lat"),
+                "state": row.get("state"),
+                "region": row.get("region"),
+                "dir": row.get("dir"),
+                "corn": row.get("corn"),
+                "usdm_level": current.get(str(cid)),
+                "prev_usdm_level": previous.get(str(cid)),
+            }
+        )
+    return week, cells
+
+
 def spatial(*, at_ms=None, root=None) -> dict:
     root = _frozen_root(root)
     (day, hour), cells = _latest_cells(root, at_ms)
+    synthesized_week = None
+    if not cells:
+        synthesized_week, cells = _grid_cells_from_usdm(root, at_ms)
+        if cells:
+            day, hour = synthesized_week, 0
     if cells and any(row.get("lon") is None or row.get("lat") is None for row in cells):
         grid_meta = _grid_metadata(root)
         if grid_meta:
@@ -419,7 +523,10 @@ def spatial(*, at_ms=None, root=None) -> dict:
         if day_dirs:
             gages = [_gage(row) for row in read_rows(day_dirs[-1] / "data.parquet")]
     history = _usdm_weeks(root)
-    usdm_slot = _epoch_ms(history[-1][0]) if history else None
+    if synthesized_week is not None:
+        usdm_slot = _epoch_ms(synthesized_week)
+    else:
+        usdm_slot = _epoch_ms(history[-1][0]) if history else None
     slot = _epoch_ms(day, hour) if day else None
     return {
         "at": slot,
@@ -461,6 +568,91 @@ def _forecast_meta(root) -> dict | None:
     if Path(path).is_file():
         return read_json(path)
     return None
+
+
+# USDM issue weeks are effective on Tuesday (weekday() == 1 in UTC).
+_USDM_WEEKDAY = 1
+_WEEK_FORMATS = ("%Y-%m-%d", "%Y%m%d")
+
+
+def _normalize_week(value) -> str | None:
+    """Parse a ``YYYY-MM-DD`` or ``YYYYMMDD`` week into an ISO date string, else ``None``."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for fmt in _WEEK_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def _week_of(at_ms: int) -> str:
+    """USDM issue week (Tuesday on or before) that contains ``at_ms`` (epoch ms, UTC)."""
+    day = datetime.fromtimestamp(int(at_ms) / 1000.0, tz=timezone.utc).date()
+    offset = (day.weekday() - _USDM_WEEKDAY) % 7
+    return (day - timedelta(days=offset)).isoformat()
+
+
+def _requested_week(*, at_ms=None, week=None) -> str | None:
+    explicit = _normalize_week(week)
+    if explicit is not None:
+        return explicit
+    if at_ms is not None:
+        return _week_of(at_ms)
+    return None
+
+
+def _forecast_snapshots(root=None) -> list[dict]:
+    """Available drought forecasts (active version + retained versions), newest issue week first.
+
+    Each snapshot is a stable, already-resolved serving directory so a concurrent ``current``
+    swap cannot mix its ``meta.json`` with another version's parquet.
+    """
+    candidates = [serving_paths.serving_root(root)]
+    versions = serving_paths.versions_root(root)
+    if versions.is_dir():
+        candidates.extend(sorted(child for child in versions.iterdir() if child.is_dir()))
+    snapshots: list[dict] = []
+    seen: set[str] = set()
+    for base in candidates:
+        meta = _forecast_meta(base)
+        if not meta:
+            continue
+        as_of = _normalize_week(meta.get("as_of_week"))
+        if not as_of or as_of in seen:
+            continue
+        seen.add(as_of)
+        snapshots.append(
+            {
+                "root": base,
+                "meta": meta,
+                "asOfWeek": as_of,
+                "targetWeek": _normalize_week(meta.get("target_week")) or as_of,
+            }
+        )
+    snapshots.sort(key=lambda item: item["asOfWeek"], reverse=True)
+    return snapshots
+
+
+def _select_snapshot(snapshots: list[dict], requested_week: str | None) -> tuple[dict | None, str]:
+    """Pick the as-of forecast for ``requested_week``: exact, latest-on-or-before, or earliest."""
+    if not snapshots:
+        return None, "none"
+    if requested_week is None:
+        return snapshots[0], "latest"
+    on_or_before = [s for s in snapshots if s["asOfWeek"] <= requested_week]
+    if on_or_before:
+        chosen = on_or_before[0]
+        return chosen, ("exact" if chosen["asOfWeek"] == requested_week else "asof")
+    return snapshots[-1], "earliest"
+
+
+def _forecast_range(requested_week: str | None, snapshot: dict) -> bool | None:
+    if requested_week is None:
+        return None
+    return snapshot["asOfWeek"] <= requested_week <= snapshot["targetWeek"]
 
 
 def _region_forecast_item(row: dict) -> dict:
@@ -548,26 +740,73 @@ def drought_forecast_model(*, root=None) -> dict:
     return {"available": meta is not None, "model": meta}
 
 
-def drought_forecast_regions(*, root=None) -> dict:
-    """Return region-level t+1 drought forecast summaries from the active serving version."""
-    root = _frozen_root(root)
-    meta = _forecast_meta(root)
-    path = serving_paths.forecast_drought_regions_path(root=root)
+def drought_forecast_regions(*, at_ms=None, week=None, root=None) -> dict:
+    """Return region-level t+1 drought summaries for the week at/covering ``at_ms``/``week``."""
+    requested = _requested_week(at_ms=at_ms, week=week)
+    snapshot, selection = _select_snapshot(_forecast_snapshots(root), requested)
+    if snapshot is None:
+        return {
+            "available": False,
+            "meta": None,
+            "regions": [],
+            "requestedWeek": requested,
+            "asOfWeek": None,
+            "targetWeek": None,
+            "inRange": False,
+            "selection": selection,
+        }
+    path = serving_paths.forecast_drought_regions_path(root=snapshot["root"])
     regions = (
         [_region_forecast_item(row) for row in read_rows(path)] if Path(path).is_file() else []
     )
-    return {"available": bool(regions), "meta": meta, "regions": regions}
+    return {
+        "available": bool(regions),
+        "meta": snapshot["meta"],
+        "regions": regions,
+        "requestedWeek": requested,
+        "asOfWeek": snapshot["asOfWeek"],
+        "targetWeek": snapshot["targetWeek"],
+        "inRange": _forecast_range(requested, snapshot),
+        "selection": selection,
+    }
 
 
 def drought_forecast(
-    *, region: str | None = None, state: str | None = None, limit: int = 5000, root=None
+    *,
+    region: str | None = None,
+    state: str | None = None,
+    limit: int = 5000,
+    at_ms=None,
+    week=None,
+    root=None,
 ) -> dict:
-    """Return cell-level t+1 drought predictions from the active serving version."""
-    root = _frozen_root(root)
-    meta = _forecast_meta(root)
-    path = serving_paths.forecast_drought_cells_path(root=root)
+    """Return cell-level t+1 drought predictions for the week at/covering ``at_ms``/``week``."""
+    requested = _requested_week(at_ms=at_ms, week=week)
+    snapshot, selection = _select_snapshot(_forecast_snapshots(root), requested)
+    if snapshot is None:
+        return {
+            "available": False,
+            "meta": None,
+            "count": 0,
+            "cells": [],
+            "requestedWeek": requested,
+            "asOfWeek": None,
+            "targetWeek": None,
+            "inRange": False,
+            "selection": selection,
+        }
+    meta = snapshot["meta"]
+    base = {
+        "meta": meta,
+        "requestedWeek": requested,
+        "asOfWeek": snapshot["asOfWeek"],
+        "targetWeek": snapshot["targetWeek"],
+        "inRange": _forecast_range(requested, snapshot),
+        "selection": selection,
+    }
+    path = serving_paths.forecast_drought_cells_path(root=snapshot["root"])
     if not Path(path).is_file():
-        return {"available": False, "meta": meta, "count": 0, "cells": []}
+        return {"available": False, "count": 0, "cells": [], **base}
     rows = read_rows(path)
     if region is not None:
         rows = [row for row in rows if row.get("region") == region]
@@ -575,7 +814,7 @@ def drought_forecast(
         wanted = state.strip().lower()
         rows = [row for row in rows if str(row.get("state") or "").strip().lower() == wanted]
     cells = [_cell_forecast_item(row) for row in rows[:limit]]
-    return {"available": True, "meta": meta, "count": len(cells), "cells": cells}
+    return {"available": True, "count": len(cells), "cells": cells, **base}
 
 
 def outlook(region_id, *, root=None) -> dict:
