@@ -605,15 +605,20 @@ def _requested_week(*, at_ms=None, week=None) -> str | None:
 
 
 def _forecast_snapshots(root=None) -> list[dict]:
-    """Available drought forecasts (active version + retained versions), newest issue week first.
+    """Available drought forecasts (active version, retained versions, weekly history).
 
     Each snapshot is a stable, already-resolved serving directory so a concurrent ``current``
-    swap cannot mix its ``meta.json`` with another version's parquet.
+    swap cannot mix its ``meta.json`` with another version's parquet. The append-only
+    ``forecast_history/`` tree (one mini serving base per issue week) lets the selector pick the
+    forecast for the week the dashboard is viewing even beyond the small retained-version count.
     """
     candidates = [serving_paths.serving_root(root)]
     versions = serving_paths.versions_root(root)
     if versions.is_dir():
         candidates.extend(sorted(child for child in versions.iterdir() if child.is_dir()))
+    history = serving_paths.forecast_drought_history_root(root=root)
+    if history.is_dir():
+        candidates.extend(sorted(child for child in history.iterdir() if child.is_dir()))
     snapshots: list[dict] = []
     seen: set[str] = set()
     for base in candidates:

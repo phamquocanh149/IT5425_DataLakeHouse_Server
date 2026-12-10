@@ -1,100 +1,109 @@
 """USGS Bronze reference crawler (reference only — not part of the installable package).
 
+Bundled into a single self-contained file from ``USGS_PDT``:
+``bronze/scripts/core.py`` (the crawler: ``Config``/``API``/``Store``/``discover``/
+``crawl``/``validate``/``export``/``compare``) plus ``require_api_key``/``run_all`` from
+``bronze/scripts/workflow.py``.
+
 One job: turn the USGS Water Data OGC API into the USGS Bronze layout the Server medallion
 reads (station catalog, per-(site,year) normalized Parquet partitions, the raw page archive
 and the checkpoint). This is the reference for how the Client obtains upstream data; the
 Server main flow takes USGS Bronze from the Client and never crawls upstream itself.
 
-The shared Bronze contract (``Config``/``Store``/``SCHEMA``/``job_path``/``errors``) lives in
-``climate_platform.datasets.usgs`` so the crawler and the medallion agree on the layout.
+``run_all`` reuses the Server's shared station preprocessing (``audit_raw``/``preprocess``)
+from ``climate_platform.datasets.usgs.preprocess`` so the crawl agrees with the medallion.
 
-Usage through the CLI (``scripts/process_data/usgs/run_usgs.py``):
-    run_usgs.py discover
-    run_usgs.py crawl --limit-sites 1
-    run_usgs.py run
+Usage:
+    python crawl_usgs.py discover
+    python crawl_usgs.py crawl --limit-sites 1
+    python crawl_usgs.py run
 """
 
 from __future__ import annotations
-
+import csv
 import gzip
 import hashlib
 import json
 import math
 import os
 import random
+import sqlite3
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict
+from dataclasses import dataclass, asdict
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qsl, urlencode
 
 import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from climate_platform.common.clock import utc_now_iso
-from climate_platform.datasets.usgs.bronze import SCHEMA
-from climate_platform.datasets.usgs.errors import APIError, AuthError
-from climate_platform.datasets.usgs.export import export
-from climate_platform.datasets.usgs.paths import job_path
-from climate_platform.datasets.usgs.preprocess import audit_raw, preprocess
-from climate_platform.datasets.usgs.store import Store
-from climate_platform.datasets.usgs.validate import validate
-from climate_platform.medallion.io import write_json_atomic
-
 BASE = "https://api.waterdata.usgs.gov/ogcapi/v1/collections/"
 
+def now():
+    return datetime.now(timezone.utc).isoformat()
 
-# --- USGS Water Data OGC API client -------------------------------------------------------
-
+def atomic_json(path, obj):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 def safe_url(url):
     p = urlsplit(str(url))
-    return urlunsplit(
-        (
-            p.scheme,
-            p.netloc,
-            p.path,
-            urlencode(
-                [
-                    (k, v)
-                    for k, v in parse_qsl(p.query)
-                    if k.lower() not in {"api_key", "apikey", "token"}
-                ]
-            ),
-            "",
-        )
-    )
+    return urlunsplit((p.scheme, p.netloc, p.path, urlencode([
+        (k, v) for k, v in parse_qsl(p.query) if k.lower() not in {"api_key", "apikey", "token"}
+    ]), ""))
 
+@dataclass
+class Config:
+    start: str = "2020-01-01"
+    end: str = "2022-12-31"
+    regions: tuple = tuple(f"{i:02d}" for i in range(1, 19))
+    output: str = "bronze/data"
+    workers: int = 2
+    requests_per_second: float = 0.25
+    page_size: int = 1000
+    retries: int = 6
+
+    def check(self):
+        if date.fromisoformat(self.start) > date.fromisoformat(self.end):
+            raise ValueError("start must not exceed end")
+        if self.workers < 1 or self.requests_per_second <= 0 or self.page_size < 1 or self.retries < 0:
+            raise ValueError("Invalid concurrency, rate, page size or retries")
+        if not self.regions or not set(self.regions) <= {f"{i:02d}" for i in range(1, 19)}:
+            raise ValueError("regions must be strings 01 through 18")
+        return self
+
+class AuthError(RuntimeError):
+    pass
+class APIError(RuntimeError):
+    pass
 
 class API:
     def __init__(self, config, transport=None, sleep=time.sleep):
         self.config = config
         key = os.environ.get("USGS_API_KEY")
-        self.client = httpx.Client(
-            timeout=90, transport=transport, headers={"X-Api-Key": key} if key else {}
-        )
+        self.client = httpx.Client(timeout=90, transport=transport,
+                                   headers={"X-Api-Key": key} if key else {})
         self.sleep = sleep
         self.lock = threading.Lock()
-        self.cooldown_path = Path(config.output) / "reports" / "rate_limit.json"
+        self.cooldown_path = Path(config.output) / 'reports' / 'rate_limit.json'
         self.retry_not_before = 0.0
         if self.cooldown_path.exists():
             saved = json.loads(self.cooldown_path.read_text())
-            self.retry_not_before = float(saved.get("retry_not_before", 0))
+            self.retry_not_before = float(saved.get('retry_not_before', 0))
             if not math.isfinite(self.retry_not_before):
-                raise ValueError("Invalid stored rate-limit deadline")
+                raise ValueError('Invalid stored rate-limit deadline')
         remaining = max(0, self.retry_not_before - time.time())
         self.next_request = time.monotonic() + remaining
         if remaining:
-            print(
-                f"USGS cooldown restored: waiting {math.ceil(remaining)}s before requests",
-                file=sys.stderr,
-                flush=True,
-            )
+            print(f'USGS cooldown restored: waiting {math.ceil(remaining)}s before requests', file=sys.stderr, flush=True)
         self.stop = threading.Event()
 
     def close(self):
@@ -119,7 +128,7 @@ class API:
             except httpx.TransportError:
                 if attempt == self.config.retries:
                     raise APIError("Transport failure after retries") from None
-                self.sleep(min(60, 2**attempt) + random.random())
+                self.sleep(min(60, 2 ** attempt) + random.random())
                 continue
             if r.status_code in (401, 403):
                 self.stop.set()
@@ -127,43 +136,28 @@ class API:
             if r.status_code == 429 or r.status_code >= 500:
                 if attempt == self.config.retries:
                     raise APIError(f"HTTP {r.status_code} after retries")
-                delay = min(60, 2**attempt) + random.random()
+                delay = min(60, 2 ** attempt) + random.random()
                 header = r.headers.get("Retry-After")
                 if header:
                     try:
                         delay = max(delay, float(header))
                     except ValueError:
                         try:
-                            delay = max(
-                                delay,
-                                (
-                                    parsedate_to_datetime(header) - datetime.now(timezone.utc)
-                                ).total_seconds(),
-                            )
+                            delay = max(delay, (parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds())
                         except (ValueError, TypeError):
                             pass
-                print(
-                    f"USGS HTTP {r.status_code}: retry {attempt + 1}/{self.config.retries} in {math.ceil(delay)}s",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                print(f"USGS HTTP {r.status_code}: retry {attempt + 1}/{self.config.retries} in {math.ceil(delay)}s", file=sys.stderr, flush=True)
                 with self.lock:
                     self.next_request = max(self.next_request, time.monotonic() + delay)
                     if r.status_code == 429:
                         self.retry_not_before = max(self.retry_not_before, time.time() + delay)
-                        write_json_atomic(
-                            self.cooldown_path,
-                            {
-                                "updated_at": utc_now_iso(),
-                                "last_http_status": 429,
-                                "retry_not_before": self.retry_not_before,
-                                "resume_at_utc": datetime.fromtimestamp(
-                                    self.retry_not_before, timezone.utc
-                                ).isoformat(),
-                                "rate_limit": r.headers.get("X-RateLimit-Limit"),
-                                "rate_remaining": r.headers.get("X-RateLimit-Remaining"),
-                            },
-                        )
+                        atomic_json(self.cooldown_path, {
+                            'updated_at': now(), 'last_http_status': 429,
+                            'retry_not_before': self.retry_not_before,
+                            'resume_at_utc': datetime.fromtimestamp(self.retry_not_before, timezone.utc).isoformat(),
+                            'rate_limit': r.headers.get('X-RateLimit-Limit'),
+                            'rate_remaining': r.headers.get('X-RateLimit-Remaining'),
+                        })
                 self.sleep(delay)
                 continue
             if r.status_code >= 400:
@@ -196,15 +190,11 @@ class API:
             tmp = path.with_suffix(".tmp")
             tmp.write_bytes(gzip.compress(payload, mtime=0))
             tmp.replace(path)
-            write_json_atomic(
-                path.with_suffix(".meta.json"),
-                {
-                    "url": request_url,
-                    "retrieved_at": utc_now_iso(),
-                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                    "features": len(body["features"]),
-                },
-            )
+            atomic_json(path.with_suffix(".meta.json"), {
+                "url": request_url, "retrieved_at": now(),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "features": len(body["features"]),
+            })
             yield body["features"]
             next_links = [x["href"] for x in body.get("links", []) if x.get("rel") == "next"]
             if not body["features"] and next_links:
@@ -213,28 +203,46 @@ class API:
             query = None
             index += 1
 
+class Store:
+    def __init__(self, config):
+        self.config = config.check()
+        self.root = Path(config.output)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.root / "checkpoint.sqlite")
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS jobs (
+            site TEXT, year INTEGER, region TEXT, start TEXT, end TEXT,
+            status TEXT DEFAULT 'pending', error TEXT, rows INTEGER DEFAULT 0,
+            elapsed REAL, pages INTEGER DEFAULT 0, bytes INTEGER DEFAULT 0,
+            updated TEXT, PRIMARY KEY(site,year));
+        """)
+        scope = json.dumps([config.start, config.end, sorted(config.regions)])
+        old = self.db.execute("SELECT value FROM settings WHERE key='scope'").fetchone()
+        if old and old[0] != scope:
+            raise ValueError("Output directory belongs to another date/region scope; choose a new output")
+        self.db.execute("INSERT OR IGNORE INTO settings VALUES ('scope',?)", (scope,))
+        self.db.commit()
 
-# --- Bronze crawl -------------------------------------------------------------------------
+    def update(self, site, year, status, **values):
+        values.update(status=status, updated=now())
+        self.db.execute("UPDATE jobs SET " + ",".join(f"{k}=?" for k in values) +
+                        " WHERE site=? AND year=?", [*values.values(), site, year])
+        self.db.commit()
 
-
-def text_value(x):
-    return x if isinstance(x, str) or x is None else json.dumps(x, ensure_ascii=False)
-
+    def close(self):
+        self.db.close()
 
 def discover(config, api):
     store = Store(config)
     root = store.root
     run = root / "raw" / "discovery" / str(time.time_ns())
     candidates = []
-    for features in api.pages(
-        "time-series-metadata",
-        {
-            "parameter_code": "00060",
-            "statistic_id": "00003",
-            "computation_period_identifier": "Daily",
-        },
-        run / "series",
-    ):
+    for features in api.pages("time-series-metadata", {
+        "parameter_code": "00060", "statistic_id": "00003",
+        "computation_period_identifier": "Daily",
+    }, run / "series"):
         for f in features:
             p = f["properties"]
             if not str(p.get("monitoring_location_id", "")).startswith("USGS-"):
@@ -242,24 +250,17 @@ def discover(config, api):
             candidates.append(p)
         print(f"Discovery: {len(candidates)} USGS series", flush=True)
     sites = {}
-    wanted = sorted(
-        {
-            p["monitoring_location_id"]
-            for p in candidates
-            if (not p.get("begin") or p["begin"][:10] <= config.end)
-            and (not p.get("end") or p["end"][:10] >= config.start)
-        }
-    )
+    wanted = sorted({p["monitoring_location_id"] for p in candidates
+        if (not p.get("begin") or p["begin"][:10] <= config.end)
+        and (not p.get("end") or p["end"][:10] >= config.start)})
     for offset in range(0, len(wanted), 100):
-        batch = wanted[offset : offset + 100]
+        batch = wanted[offset:offset + 100]
         if any(not s.removeprefix("USGS-").isdigit() for s in batch):
             raise APIError("Unexpected station identifier in metadata")
         expression = "id IN (" + ",".join("'" + s + "'" for s in batch) + ")"
-        for features in api.pages(
-            "monitoring-locations",
-            {"filter": expression, "filter-lang": "cql2-text"},
-            run / "locations" / str(offset),
-        ):
+        for features in api.pages("monitoring-locations", {
+            "filter": expression, "filter-lang": "cql2-text"
+        }, run / "locations" / str(offset)):
             for f in features:
                 p = f["properties"]
                 sites[p["id"]] = (p, f.get("geometry"))
@@ -279,48 +280,33 @@ def discover(config, api):
             reason = "missing_or_invalid_huc"
         elif region not in config.regions:
             reason = "outside_regions"
-        row = {
-            "site_id": site,
-            "site_number": site.removeprefix("USGS-"),
-            "name": loc.get("monitoring_location_name"),
-            "huc": huc,
-            "region": region,
+        row = {"site_id": site, "site_number": site.removeprefix("USGS-"),
+            "name": loc.get("monitoring_location_name"), "huc": huc, "region": region,
             "coordinates": geometry.get("coordinates") if geometry else None,
-            "time_series_id": p.get("id"),
-            "unit": p.get("unit_of_measure"),
-            "begin": begin or None,
-            "end": end or None,
-            "decision": reason,
-        }
+            "time_series_id": p.get("id"), "unit": p.get("unit_of_measure"),
+            "begin": begin or None, "end": end or None, "decision": reason}
         catalog.append(row)
-    write_json_atomic(root / "catalog.json", catalog)
-    write_json_atomic(
-        root / "discovery_manifest.json",
-        {
-            "created_at": utc_now_iso(),
-            "config": asdict(config),
-            "archive": str(run),
-            "series": len(catalog),
-            "included_sites": len({r["site_id"] for r in catalog if r["decision"] == "included"}),
-            "decisions": {
-                d: sum(r["decision"] == d for r in catalog)
-                for d in sorted({r["decision"] for r in catalog})
-            },
-            "region_sites": {
-                region: len(
-                    {
-                        r["site_id"]
-                        for r in catalog
-                        if r["region"] == region and r["decision"] == "included"
-                    }
-                )
-                for region in config.regions
-            },
-        },
-    )
+    atomic_json(root / "catalog.json", catalog)
+    atomic_json(root / "discovery_manifest.json", {"created_at": now(), "config": asdict(config),
+                "archive": str(run), "series": len(catalog),
+                "included_sites": len({r["site_id"] for r in catalog if r["decision"] == "included"}),
+                "decisions": {d: sum(r["decision"] == d for r in catalog) for d in sorted({r["decision"] for r in catalog})},
+                "region_sites": {region: len({r["site_id"] for r in catalog
+                    if r["region"] == region and r["decision"] == "included"}) for region in config.regions}})
     store.close()
     return catalog
 
+SCHEMA = pa.schema([
+    ("observation_id", pa.string()), ("site_id", pa.string()), ("site_number", pa.string()),
+    ("date", pa.string()), ("discharge_cfs", pa.float64()), ("raw_value", pa.string()),
+    ("unit", pa.string()), ("parameter_code", pa.string()), ("statistic_id", pa.string()),
+    ("time_series_id", pa.string()), ("approval_status", pa.string()), ("qualifier", pa.string()),
+    ("last_modified", pa.string()), ("region", pa.string()), ("year", pa.int32()),
+    ("invalid_numeric", pa.bool_()), ("unexpected_unit", pa.bool_()), ("conflict", pa.bool_()),
+])
+
+def text_value(x):
+    return x if isinstance(x, str) or x is None else json.dumps(x, ensure_ascii=False)
 
 def normalize(features, job):
     rows = {}
@@ -328,11 +314,7 @@ def normalize(features, job):
         p = f["properties"]
         day = str(p.get("time", ""))[:10]
         date.fromisoformat(day)
-        if (
-            p.get("monitoring_location_id") != job["site"]
-            or p.get("parameter_code") != "00060"
-            or p.get("statistic_id") != "00003"
-        ):
+        if p.get("monitoring_location_id") != job["site"] or p.get("parameter_code") != "00060" or p.get("statistic_id") != "00003":
             raise APIError("Response violates station/parameter/statistic filter")
         if not job["start"] <= day <= job["end"]:
             raise APIError("Response contains an out-of-range date")
@@ -344,30 +326,18 @@ def normalize(features, job):
         except (TypeError, ValueError):
             value = None
         unit = p.get("unit_of_measure")
-        unexpected = unit not in {"ft3/s", "ft^3/s", "ft3/s", "cfs"}
+        unexpected = unit not in {"ft3/s", "ft^3/s", "ft³/s", "cfs"}
         oid = str(f.get("id") or "")
         if not oid:
             raise APIError("Observation has no ID")
-        row = dict(
-            observation_id=oid,
-            site_id=job["site"],
-            site_number=job["site"].removeprefix("USGS-"),
-            date=day,
-            discharge_cfs=None if unexpected else value,
-            raw_value=text_value(raw),
-            unit=unit,
-            parameter_code="00060",
-            statistic_id="00003",
-            time_series_id=p.get("time_series_id") or p.get("timeseries_id"),
-            approval_status=text_value(p.get("approval_status", p.get("approvals_status"))),
-            qualifier=text_value(p.get("qualifier")),
-            last_modified=p.get("last_modified"),
-            region=job["region"],
-            year=job["year"],
-            invalid_numeric=value is None,
-            unexpected_unit=unexpected,
-            conflict=False,
-        )
+        row = dict(observation_id=oid, site_id=job["site"], site_number=job["site"].removeprefix("USGS-"),
+                   date=day, discharge_cfs=None if unexpected else value, raw_value=text_value(raw),
+                   unit=unit, parameter_code="00060", statistic_id="00003",
+                   time_series_id=p.get("time_series_id") or p.get("timeseries_id"),
+                   approval_status=text_value(p.get("approval_status", p.get("approvals_status"))),
+                   qualifier=text_value(p.get("qualifier")), last_modified=p.get("last_modified"),
+                   region=job["region"], year=job["year"], invalid_numeric=value is None,
+                   unexpected_unit=unexpected, conflict=False)
         if oid in rows and rows[oid] != row:
             raise APIError("Observation ID has inconsistent values across pages")
         rows[oid] = row
@@ -381,23 +351,16 @@ def normalize(features, job):
                 row["conflict"] = True
     return sorted(rows.values(), key=lambda x: (x["date"], x["observation_id"]))
 
+def job_path(root, job):
+    return root / "normalized" / f"region={job['region']}" / f"year={job['year']}" / f"{job['site']}.parquet"
 
 def download_job(config, api, job):
     started = time.monotonic()
-    archive = (
-        Path(config.output) / "raw" / "daily" / job["site"] / str(job["year"]) / str(time.time_ns())
-    )
+    archive = Path(config.output) / "raw" / "daily" / job["site"] / str(job["year"]) / str(time.time_ns())
     features, pages = [], 0
-    for batch in api.pages(
-        "daily",
-        {
-            "monitoring_location_id": job["site"],
-            "parameter_code": "00060",
-            "statistic_id": "00003",
-            "datetime": f"{job['start']}/{job['end']}",
-        },
-        archive,
-    ):
+    for batch in api.pages("daily", {"monitoring_location_id": job["site"],
+        "parameter_code": "00060", "statistic_id": "00003",
+        "datetime": f"{job['start']}/{job['end']}"}, archive):
         pages += 1
         features.extend(batch)
     rows = normalize(features, job)
@@ -406,13 +369,8 @@ def download_job(config, api, job):
     tmp = path.with_suffix(".tmp")
     pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), tmp, compression="zstd")
     tmp.replace(path)
-    return {
-        "rows": len(rows),
-        "pages": pages,
-        "bytes": sum(p.stat().st_size for p in archive.glob("*.gz")),
-        "elapsed": time.monotonic() - started,
-    }
-
+    return {"rows": len(rows), "pages": pages, "bytes": sum(p.stat().st_size for p in archive.glob("*.gz")),
+            "elapsed": time.monotonic() - started}
 
 def choose_sites(catalog, limit=None):
     included = {r["site_id"]: r for r in catalog if r["decision"] == "included"}
@@ -423,15 +381,8 @@ def choose_sites(catalog, limit=None):
     for region in sorted(groups):
         result.append(groups[region].pop(0))
     if limit is not None:
-        historical = sorted(
-            {
-                r["site_id"]
-                for r in catalog
-                if r["decision"] == "included"
-                and r.get("end")
-                and r["end"] < str(date.today().year) + "-01-01"
-            }
-        )
+        historical = sorted({r["site_id"] for r in catalog if r["decision"] == "included"
+            and r.get("end") and r["end"] < str(date.today().year) + "-01-01"})
         for site in historical:
             if site not in result:
                 result.append(site)
@@ -444,7 +395,6 @@ def choose_sites(catalog, limit=None):
                     result.append(site)
     return result if limit is None else result[:limit]
 
-
 def crawl(config, api, limit=None, site_ids=None):
     store = Store(config)
     try:
@@ -453,29 +403,21 @@ def crawl(config, api, limit=None, site_ids=None):
         if site_ids:
             unknown = set(site_ids) - set(selected)
             if unknown:
-                raise ValueError(
-                    "Requested sites are absent or ineligible: " + ", ".join(sorted(unknown))
-                )
+                raise ValueError("Requested sites are absent or ineligible: " + ", ".join(sorted(unknown)))
             selected = [s for s in selected if s in site_ids]
         mapping = {r["site_id"]: r["region"] for r in catalog if r["decision"] == "included"}
         for site in selected:
             for year in range(int(config.start[:4]), int(config.end[:4]) + 1):
                 start, end = max(config.start, f"{year}-01-01"), min(config.end, f"{year}-12-31")
-                store.db.execute(
-                    "INSERT OR IGNORE INTO jobs(site,year,region,start,end) VALUES (?,?,?,?,?)",
-                    (site, year, mapping[site], start, end),
-                )
+                store.db.execute("INSERT OR IGNORE INTO jobs(site,year,region,start,end) VALUES (?,?,?,?,?)",
+                                 (site, year, mapping[site], start, end))
         store.db.commit()
-        jobs = [
-            dict(r)
-            for r in store.db.execute("SELECT * FROM jobs ORDER BY region,site,year")
-            if r["site"] in selected and r["status"] not in {"complete", "empty"}
-        ]
+        jobs = [dict(r) for r in store.db.execute("SELECT * FROM jobs ORDER BY region,site,year")
+                if r["site"] in selected and r["status"] not in {"complete", "empty"}]
         auth_failure = None
         with ThreadPoolExecutor(max_workers=config.workers) as pool:
             pending = {}
             iterator = iter(jobs)
-
             def submit():
                 job = next(iterator, None)
                 if job is None or api.stop.is_set():
@@ -483,7 +425,6 @@ def crawl(config, api, limit=None, site_ids=None):
                 store.update(job["site"], job["year"], "running", error=None)
                 pending[pool.submit(download_job, config, api, job)] = job
                 return True
-
             for _ in range(config.workers):
                 submit()
             while pending:
@@ -493,10 +434,7 @@ def crawl(config, api, limit=None, site_ids=None):
                     metrics = future.result()
                     status = "complete" if metrics["rows"] else "empty"
                     store.update(job["site"], job["year"], status, error=None, **metrics)
-                    print(
-                        f"{job['site']} {job['year']}: {status} ({metrics['rows']} rows)",
-                        flush=True,
-                    )
+                    print(f"{job['site']} {job['year']}: {status} ({metrics['rows']} rows)", flush=True)
                 except AuthError as exc:
                     auth_failure = exc
                     store.update(job["site"], job["year"], "error", error=str(exc))
@@ -505,86 +443,221 @@ def crawl(config, api, limit=None, site_ids=None):
                     store.update(job["site"], job["year"], "error", error=message)
                 if not api.stop.is_set():
                     submit()
-        write_json_atomic(
-            store.root / "crawl_manifest.json",
-            {
-                "updated_at": utc_now_iso(),
-                "config": asdict(config),
-                "selected_sites": selected,
-                "snapshot_note": "Historical values as supplied by USGS at retrieval time",
-            },
-        )
+        atomic_json(store.root / "crawl_manifest.json", {"updated_at": now(), "config": asdict(config),
+            "selected_sites": selected, "snapshot_note": "Historical values as supplied by USGS at retrieval time"})
         if auth_failure:
             raise auth_failure
     finally:
         store.close()
 
+def validate(config):
+    store = Store(config)
+    station_stats, errors, region_stats = {}, [], {}
+    try:
+        jobs = [dict(r) for r in store.db.execute("SELECT * FROM jobs ORDER BY site,year")]
+        for job in jobs:
+            site = job["site"]
+            stat = station_stats.setdefault(site, {"site_id": site, "region": job["region"],
+                "observed_days": 0, "numeric_days": 0, "expected_days": 0, "conflict_rows": 0,
+                "invalid_numeric_rows": 0, "unexpected_unit_rows": 0, "years": []})
+            expected = (date.fromisoformat(job["end"]) - date.fromisoformat(job["start"])).days + 1
+            stat["expected_days"] += expected
+            ys = {"year": job["year"], "status": job["status"], "expected_days": expected,
+                  "observed_days": 0, "missing_ranges": [], "rows": 0}
+            if job["status"] not in {"complete", "empty"}:
+                errors.append({"site_id": site, "year": job["year"], "status": job["status"], "error": job["error"]})
+            else:
+                try:
+                    rows = pq.ParquetFile(job_path(store.root, job)).read().to_pylist()
+                    ids = [r["observation_id"] for r in rows]
+                    if len(set(ids)) != len(ids) or len(rows) != job["rows"]:
+                        raise ValueError("Duplicate IDs or checkpoint row count mismatch")
+                    if (job["status"] == "empty") != (len(rows) == 0):
+                        raise ValueError("Job status inconsistent with row count")
+                    for row in rows:
+                        date.fromisoformat(row["date"])
+                        if row["site_id"] != site or not job["start"] <= row["date"] <= job["end"] or row["parameter_code"] != "00060" or row["statistic_id"] != "00003":
+                            raise ValueError("Row violates scope")
+                    days = {r["date"] for r in rows}
+                    numeric = {r["date"] for r in rows if r["discharge_cfs"] is not None}
+                    ys.update(rows=len(rows), observed_days=len(days), numeric_days=len(numeric))
+                    stat["observed_days"] += len(days)
+                    stat["numeric_days"] += len(numeric)
+                    for flag in ("conflict", "invalid_numeric", "unexpected_unit"):
+                        stat[flag + "_rows"] += sum(r[flag] for r in rows)
+                    start_ord, end_ord = date.fromisoformat(job["start"]).toordinal(), date.fromisoformat(job["end"]).toordinal()
+                    gap = None
+                    for ordinal in range(start_ord, end_ord + 2):
+                        missing = ordinal <= end_ord and date.fromordinal(ordinal).isoformat() not in days
+                        if missing and gap is None:
+                            gap = ordinal
+                        elif not missing and gap is not None:
+                            ys["missing_ranges"].append([date.fromordinal(gap).isoformat(), date.fromordinal(ordinal - 1).isoformat()])
+                            gap = None
+                except (OSError, ValueError, pa.ArrowException) as exc:
+                    errors.append({"site_id": site, "year": job["year"], "error": str(exc)})
+            stat["years"].append(ys)
+        year_stats = {}
+        for stat in station_stats.values():
+            for ys in stat["years"]:
+                group = year_stats.setdefault(str(ys["year"]), {"sites": 0, "rows": 0, "observed_days": 0, "expected_days": 0})
+                group["sites"] += 1
+                for field in ("rows", "observed_days", "expected_days"):
+                    group[field] += ys[field]
+            stat["missing_days"] = stat["expected_days"] - stat["observed_days"]
+            stat["coverage"] = stat["observed_days"] / stat["expected_days"]
+            region = region_stats.setdefault(stat["region"], {"sites": 0, "observed_days": 0, "expected_days": 0})
+            region["sites"] += 1
+            region["observed_days"] += stat["observed_days"]
+            region["expected_days"] += stat["expected_days"]
+        catalog = json.loads((store.root / "catalog.json").read_text()) if (store.root / "catalog.json").exists() else []
+        eligible = {r["site_id"] for r in catalog if r["decision"] == "included"}
+        expected = {(site, year) for site in eligible
+                    for year in range(int(config.start[:4]), int(config.end[:4]) + 1)}
+        actual = {(j["site"], j["year"]) for j in jobs}
+        planned = len(expected)
+        regions = {r["site_id"]: r["region"] for r in catalog if r["decision"] == "included"}
+        for job in jobs:
+            key = (job["site"], job["year"])
+            if (key not in expected or job["region"] != regions.get(job["site"])
+                    or job["start"] != max(config.start, f"{job['year']}-01-01")
+                    or job["end"] != min(config.end, f"{job['year']}-12-31")):
+                errors.append({"site_id": job["site"], "year": job["year"], "error": "Job differs from catalog/date/region scope"})
+        report = {"created_at": now(), "scope": asdict(config), "stations": list(station_stats.values()),
+            "regions": region_stats, "years": year_stats, "unresolved_jobs": errors, "eligible_sites": len(eligible),
+            "pilot_characteristics": {
+                "regions": sorted(region_stats),
+                "full_coverage_sites": [s["site_id"] for s in station_stats.values() if s["coverage"] == 1],
+                "gapped_sites": [s["site_id"] for s in station_stats.values() if 0 < s["coverage"] < 1],
+                "historically_ended_series_sites": sorted({r["site_id"] for r in catalog
+                    if r["site_id"] in station_stats and r.get("end") and r["end"] < str(date.today().year) + "-01-01"}),
+            },
+            "unplanned_jobs": len(expected - actual), "unexpected_jobs": len(actual - expected), "total_jobs": len(jobs),
+            "all_jobs_successful": bool(expected) and not errors and expected == actual,
+            "status_counts": {s: sum(j["status"] == s for j in jobs) for s in ("pending", "running", "complete", "empty", "error")},
+            "metrics": {"elapsed_worker_seconds": sum(j["elapsed"] or 0 for j in jobs),
+                        "pages": sum(j["pages"] for j in jobs), "raw_bytes": sum(j["bytes"] for j in jobs)},
+            "note": "Missing days are not filled. Expected days cover requested calendar scope, not station operating lifetime."}
+        successful = [j for j in jobs if j["status"] in {"complete", "empty"}]
+        remaining = max(0, planned - len(successful))
+        if successful:
+            average_elapsed = sum(j["elapsed"] or 0 for j in successful) / len(successful)
+            average_pages = sum(j["pages"] for j in successful) / len(successful)
+            report["estimate"] = {
+                "remaining_jobs": remaining,
+                "remaining_raw_bytes": round(remaining * sum(j["bytes"] for j in successful) / len(successful)),
+                "ideal_remaining_wall_seconds": round(max(remaining * average_elapsed / config.workers,
+                    remaining * average_pages / config.requests_per_second)),
+                "note": "Pilot extrapolation only; excludes future rate-limit waits, retries and changes in station density.",
+            }
+        atomic_json(store.root / "reports" / "quality.json", report)
+        atomic_json(store.root / "reports" / "unresolved_jobs.json", errors)
+        return report
+    finally:
+        store.close()
 
-# --- Full reference workflow --------------------------------------------------------------
+def export(config):
+    store = Store(config)
+    try:
+        folder = store.root / "csv"
+        folder.mkdir(exist_ok=True)
+        sites = [r[0] for r in store.db.execute("SELECT DISTINCT site FROM jobs ORDER BY site")]
+        files = []
+        for site in sites:
+            jobs = [dict(r) for r in store.db.execute("SELECT * FROM jobs WHERE site=? AND status IN ('complete','empty') ORDER BY year", (site,))]
+            path = folder / f"{site}.csv"
+            with path.with_suffix(".tmp").open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=SCHEMA.names)
+                writer.writeheader()
+                for job in jobs:
+                    writer.writerows(pq.ParquetFile(job_path(store.root, job)).read().to_pylist())
+            path.with_suffix(".tmp").replace(path)
+            files.append(str(path))
+        atomic_json(store.root / "export_manifest.json", {"created_at": now(), "csv_files": files,
+            "warning": "Read quality.json for incomplete jobs; site IDs must be imported as text."})
+        return files
+    finally:
+        store.close()
 
+def compare(config, reference):
+    """Compare user-downloaded CSV: site_id,date,discharge_cfs (minimum 5 sites)."""
+    with open(reference, newline="", encoding="utf-8-sig") as f:
+        refs = list(csv.DictReader(f))
+    if not refs or not {"site_id", "date", "discharge_cfs"} <= set(refs[0]):
+        raise ValueError("Reference needs site_id,date,discharge_cfs columns")
+    sites = {r["site_id"] for r in refs}
+    if len(sites) < 5:
+        raise ValueError("Manual cross-check requires at least five stations")
+    store = Store(config)
+    mismatches = []
+    try:
+        for site in sites:
+            observations = {}
+            for job in store.db.execute("SELECT * FROM jobs WHERE site=? AND status IN ('complete','empty')", (site,)):
+                for r in pq.ParquetFile(job_path(store.root, job)).read().to_pylist():
+                    observations.setdefault(r["date"], set()).add(r["discharge_cfs"])
+            for ref in (r for r in refs if r["site_id"] == site):
+                expected = float(ref["discharge_cfs"])
+                actual = observations.get(ref["date"], set())
+                if not any(v is not None and math.isclose(v, expected, rel_tol=1e-9, abs_tol=1e-9) for v in actual):
+                    mismatches.append({**ref, "actual": list(actual)})
+        result = {"checked_at": now(), "reference": str(reference),
+                  "reference_sha256": hashlib.sha256(Path(reference).read_bytes()).hexdigest(),
+                  "sites": len(sites), "rows": len(refs), "mismatches": mismatches, "passed": not mismatches}
+        atomic_json(store.root / "reports" / "manual_comparison.json", result)
+        return result
+    finally:
+        store.close()
+
+# --- Full reference workflow (from bronze/scripts/workflow.py) ---
+
+from climate_platform.datasets.usgs.preprocess import audit_raw, preprocess
 
 def require_api_key():
-    if not os.environ.get("USGS_API_KEY", "").strip():
-        raise ValueError(
-            "USGS_API_KEY is required before a full crawl. Configure it in the process environment; never put the key in logs or chat."
-        )
+    if not os.environ.get('USGS_API_KEY', '').strip():
+        raise ValueError('USGS_API_KEY is required before a full crawl. Configure it in the process environment; never put the key in logs or chat.')
 
 
 def run_all(config, max_donors=20):
-    path = Path(config.output) / "reports" / "workflow_status.json"
-    state = {
-        "started_at": utc_now_iso(),
-        "status": "running",
-        "stage": "validate_existing",
-        "manual_comparison_completed": False,
-    }
-    write_json_atomic(path, state)
+    path = Path(config.output) / 'reports' / 'workflow_status.json'
+    state = {'started_at': now(), 'status': 'running', 'stage': 'validate_existing',
+             'manual_comparison_completed': False}
+    atomic_json(path, state)
     try:
         report = validate(config)
-        if not report["all_jobs_successful"]:
-            state.update(stage="crawl", remaining_unplanned_jobs=report["unplanned_jobs"])
-            write_json_atomic(path, state)
+        if not report['all_jobs_successful']:
+            state.update(stage='crawl', remaining_unplanned_jobs=report['unplanned_jobs'])
+            atomic_json(path, state)
             require_api_key()
             api = API(config)
             try:
                 crawl(config, api)
             finally:
                 api.close()
-        state["stage"] = "validate"
-        write_json_atomic(path, state)
+        state['stage'] = 'validate'
+        atomic_json(path, state)
         report = validate(config)
-        if not report["all_jobs_successful"]:
-            raise ValueError(
-                "Full crawl has unfinished jobs or validation errors. Rerun after addressing reports/quality.json."
-            )
-        state["stage"] = "audit_raw"
-        write_json_atomic(path, state)
-        if not audit_raw(config)["passed"]:
-            raise ValueError("Raw archive verification failed. See reports/raw_audit.json.")
-        state["stage"] = "export"
-        write_json_atomic(path, state)
+        if not report['all_jobs_successful']:
+            raise ValueError('Full crawl has unfinished jobs or validation errors. Rerun after addressing reports/quality.json.')
+        state['stage'] = 'audit_raw'
+        atomic_json(path, state)
+        if not audit_raw(config)['passed']:
+            raise ValueError('Raw archive verification failed. See reports/raw_audit.json.')
+        state['stage'] = 'export'
+        atomic_json(path, state)
         export(config)
-        state["stage"] = "preprocess"
-        write_json_atomic(path, state)
+        state['stage'] = 'preprocess'
+        atomic_json(path, state)
         result = preprocess(config, max_donors)
-        state.update(
-            status="complete",
-            stage="complete",
-            completed_at=utc_now_iso(),
-            preprocessing_output=str(result),
-        )
-        reference = Path(config.output) / "reports" / "manual_comparison.json"
+        state.update(status='complete', stage='complete', completed_at=now(), preprocessing_output=str(result))
+        reference = Path(config.output) / 'reports' / 'manual_comparison.json'
         if reference.exists():
-            state["manual_comparison_completed"] = bool(
-                json.loads(reference.read_text()).get("passed")
-            )
-        write_json_atomic(path, state)
+            import json
+            state['manual_comparison_completed'] = bool(json.loads(reference.read_text()).get('passed'))
+        atomic_json(path, state)
         return result
     except BaseException as exc:
-        state.update(
-            status="blocked" if isinstance(exc, ValueError) else "interrupted",
-            stopped_at=utc_now_iso(),
-            reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
-        )
-        write_json_atomic(path, state)
+        state.update(status='blocked' if isinstance(exc, ValueError) else 'interrupted', stopped_at=now(),
+                     reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+        atomic_json(path, state)
         raise

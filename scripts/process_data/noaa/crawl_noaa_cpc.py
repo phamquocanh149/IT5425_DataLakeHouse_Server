@@ -6,14 +6,14 @@ NOAA CPC Teleconnections Bronze Crawler
 Downloads the 4 official NOAA Climate Prediction Center (CPC) teleconnection
 datasets into an immutable, date-partitioned Bronze snapshot:
 
-    data_lake/bronze/noaa/ingest_date=YYYY-MM-DD/
+    bronze/data/ingest_date=YYYY-MM-DD/
         - norm.daily.ao.cdas.z1000.19500101_current.csv   (AO daily index)
         - norm.daily.nao.cdas.z500.19500101_current.csv   (NAO daily index)
         - norm.daily.pna.cdas.z500.19500101_current.csv   (PNA daily index)
         - wksst9120.for                                   (Weekly Nino 3.4 SST/SSTA, 1991-2020 base)
         - _manifest.json                                  (Source + saved SHA-256, URLs, row counts)
 
-Also updates data_lake/bronze/noaa/manifest_download.csv with ingestion status records.
+Also updates bronze/data/manifest_download.csv with ingestion status records.
 
 Usage:
     python bronze/scripts/crawl_noaa_cpc.py
@@ -27,7 +27,6 @@ import argparse
 import csv
 import hashlib
 import json
-import os
 import sys
 import urllib.request
 from datetime import date, datetime
@@ -48,12 +47,11 @@ DAILY_FILES: Dict[str, str] = {
 ENSO_URL = "https://www.cpc.ncep.noaa.gov/data/indices/wksst9120.for"
 ENSO_OUT = "wksst9120.for"
 
-SERVER_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_BRONZE_ROOT = (
-    Path(os.environ["NOAA_BRONZE_ROOT"])
-    if os.environ.get("NOAA_BRONZE_ROOT")
-    else SERVER_ROOT / "data_lake" / "bronze" / "noaa"
-)
+
+def resolve_repo_root() -> Path:
+    script_dir = Path(__file__).resolve().parent
+    candidate = script_dir.parent.parent
+    return candidate if (candidate / "bronze").exists() else script_dir.parent
 
 
 def fetch(url: str, timeout: int = 60) -> bytes:
@@ -98,7 +96,7 @@ def filter_enso(raw: bytes, start: date, end: date) -> Tuple[str, int]:
 
 
 def update_manifest_csv(csv_path: Path, records: List[Dict[str, object]]) -> None:
-    """Append or write ingestion rows to data_lake/bronze/noaa/manifest_download.csv."""
+    """Append or write ingestion rows to bronze/data/manifest_download.csv."""
     fieldnames = [
         "ingest_date",
         "category",
@@ -130,14 +128,15 @@ def update_manifest_csv(csv_path: Path, records: List[Dict[str, object]]) -> Non
 
 
 def parse_args() -> argparse.Namespace:
+    repo_root = resolve_repo_root()
     parser = argparse.ArgumentParser(
         description="Crawl NOAA/CPC teleconnection indices (AO, NAO, PNA, ENSO Nino3.4) into Bronze."
     )
     parser.add_argument(
         "--bronze-root",
         type=Path,
-        default=DEFAULT_BRONZE_ROOT,
-        help="Destination Bronze data directory (default: data_lake/bronze/noaa).",
+        default=repo_root / "bronze" / "data",
+        help="Destination Bronze data directory (default: <repo_root>/bronze/data).",
     )
     parser.add_argument(
         "--ingest-date",
@@ -207,11 +206,7 @@ def main() -> None:
         raw = fetch(url)
         if args.keep_raw_full:
             saved_bytes = raw
-            rows = max(
-                0,
-                len(raw.decode("utf-8", errors="replace").splitlines())
-                - (1 if kind == "daily" else 4),
-            )
+            rows = max(0, len(raw.decode("utf-8", errors="replace").splitlines()) - (1 if kind == "daily" else 4))
             kept_range = "full_history"
         else:
             if kind == "daily":

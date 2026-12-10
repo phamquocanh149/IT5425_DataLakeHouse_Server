@@ -128,3 +128,56 @@ def run_forecast(
         **summary_holder,
         "serving_report": report.get("report"),
     }
+
+
+def run_forecast_range(
+    *,
+    warehouse_path: str | Path | None = None,
+    model_path: str | Path | None = None,
+    serving_dir: str | Path | None = None,
+    grid_reference_path: str | Path | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    log=print,
+) -> dict:
+    """Backfill one t+7d forecast snapshot per warehouse week into ``forecast_history/``.
+
+    The features are built once and reused across weeks, so a full-window backfill is cheap. Each
+    week lands in its own ``<serving>/forecast_history/<as_of>/`` tree that the monitor API's
+    snapshot selector reads exactly like a retained version, letting the dashboard pick the
+    forecast that matches the week being viewed instead of a single frozen "latest" artifact.
+    """
+    source_root = Path(warehouse_path) if warehouse_path else default_warehouse_dir()
+    model_source = Path(model_path) if model_path else default_checkpoint_path()
+
+    grid_ref = (
+        Path(grid_reference_path)
+        if grid_reference_path is not None
+        else serving_paths.grid_path("reference.parquet", root=serving_dir)
+    )
+    if not grid_ref.is_file():
+        grid_ref = None
+
+    try:
+        items = predict.predict_weeks(
+            source_root,
+            model_source,
+            start=start,
+            end=end,
+            grid_reference_path=grid_ref,
+        )
+    except FileNotFoundError as exc:
+        log(f"[ml-backfill] waiting: {exc}")
+        return {"status": "WAITING", "reason": str(exc)}
+
+    base = serving_paths.serving_base(serving_dir)
+    weeks: list[dict] = []
+    for as_of, cells_df, regions_df, meta in items:
+        week_root = serving_paths.forecast_drought_history_week_root(as_of, root=base)
+        serving_forecast.write_drought_forecast_history(week_root, cells_df, regions_df, meta)
+        weeks.append(
+            {"as_of_week": as_of, "target_week": meta["target_week"], "cells": meta["cells"]}
+        )
+        log(f"[ml-backfill] {as_of} -> {meta['target_week']} ({meta['cells']} cells)")
+
+    return {"status": "complete", "count": len(weeks), "weeks": weeks}

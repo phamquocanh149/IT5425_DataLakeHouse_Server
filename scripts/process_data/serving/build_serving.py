@@ -33,7 +33,7 @@ ALL_FEEDS = ("nldas_hourly", "usdm_weekly", "usgs_daily", "noaa_tele", "noaa_ens
 # Commands that write into the serving tree and therefore run inside a versioned snapshot.
 # ``hourly-silver`` writes NLDAS Silver, so it is not versioned here.
 VERSIONED_COMMANDS = frozenset(
-    {"catalog", "grid", "usdm", "nldas-hourly", "feeds", "alerts", "all"}
+    {"catalog", "grid", "usdm", "nldas-hourly", "feeds", "all"}
 )
 
 
@@ -250,10 +250,11 @@ def _usdm_levels_frame(history_rows):
 
 
 def cmd_alerts(args):
-    """Run the dashboard alert rules over the built serving feeds."""
+    """Run the dashboard alert rules over the built serving feeds (active ``current`` tree)."""
     from climate_platform.modules.monitor import rules
+    from climate_platform.serving.paths import serving_root
 
-    root = _serving_root(args.output)
+    root = serving_root(args.output)
     return rules.scan(root=root, feeds=args.feeds.split(",") if args.feeds else None)
 
 

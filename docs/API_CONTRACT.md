@@ -132,7 +132,7 @@ a Docker volume shared with the Dagster workers); alerts come from the mutable l
 | GET | `/api/forecast/drought/regions?at=&week=` | region-level `t+1` drought forecast summaries (`serving/forecast/drought/regions.parquet`) for the same as-of week selection |
 | GET | `/api/forecast/drought/model` | active pre-trained Random Forest checkpoint metadata, hyperparameters & per-source feature importances (`serving/forecast/drought/meta.json`) |
 | GET | `/api/outliers?feedId=&from=&to=&feature=&threshold=&limit=` | precomputed feature z-scores + `hot_cells` (`OUTLIER` DTOs with `hotCells` + `where`) |
-| GET | `/api/alerts?status=` | `metadata/monitor.sqlite3` |
+| GET | `/api/alerts?status=&from=&to=&at=&limit=&offset=` | `metadata/monitor.sqlite3`; `from`/`to` are an epoch-ms **data-time** window (span overlap, same window as `/api/batches`); `at` is an as-of cutoff (epoch ms) that hides alerts whose data has not arrived yet and clips a grouped alert to the slots `≤ at`; `limit` ≤ 20000, `offset` pages |
 | POST | `/api/alerts` | create an alert (ledger) |
 | POST | `/api/alerts/{id}/ack` | set status `ack` |
 | POST | `/api/alerts/{id}/resolve` body `{note}` | set status `resolved` + note |
@@ -158,7 +158,18 @@ return **404**; invalid alert transitions/payloads return **400**.
 `Batch.features[featureId] = {mean, mu, sd, nullRate, z, min, max, byZone, hotCells}`;
 `byZone[zoneId] = [value, expected, sd]`. Alerts expose `type`, `runbookId`, `severity`,
 `datasetId`, `feedId`, `featureId`, `region`, `slot`, `lastSlot`, `batchIds`, `count`,
-`firstAt`, `lastAt`, `message`, `detail`, `status`, `note`. The 14 detection rules
+`firstAt`, `lastAt`, `message`, `detail`, `status`, `note`. `firstAt`/`lastAt` are epoch-ms
+**data** times (the first/last serving slot behind the alert), so they line up with the
+`/api/batches` log; the wall-clock scan time is kept in `createdAt`/`updatedAt`. `count` is the
+number of **distinct** batches behind the alert: a re-scan is idempotent (it does not inflate the
+count) and grouping uses the data-slot window, so a gap larger than 2×cadence opens a new alert.
+A scan also **ages out** an open alert that has not recurred within 2×cadence of the feed's newest
+slot (status becomes `resolved`; the row and its de-dup tokens are kept), so the open list tracks
+the current state instead of accumulating the whole history. The optional `at` cutoff (epoch ms,
+same "dashboard time" param as `/api/spatial` and `/api/forecast/drought`) makes the list match the
+simulated clock: alerts whose `slot`/`firstAt` is after `at` are dropped, and an alert that spans
+past `at` is clipped so `lastSlot`/`lastAt`/`count` only cover the slots `≤ at`. Without `at` the
+list is unchanged. The 14 detection rules
 (`MISSING_BATCH`, `LATE_BATCH`, `LOW_COMPLETENESS`, `REGION_OUTAGE`, `NULL_SPIKE`,
 `OUT_OF_RANGE`, `OUTLIER`, `UNIT_SHIFT`, `FLATLINE`, `DUPLICATE_BATCH`, `SCHEMA_DRIFT`,
 `DERIVED_MISMATCH`, `LABEL_JUMP`, `EARLY_WARNING`) live in

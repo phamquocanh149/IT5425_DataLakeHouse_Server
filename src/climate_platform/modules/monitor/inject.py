@@ -1083,13 +1083,18 @@ def merge_alerts(
     *,
     status: str | None = None,
     include_live: bool = False,
+    from_ms: int | None = None,
+    to_ms: int | None = None,
+    at_ms: int | None = None,
+    limit: int = 500,
+    offset: int = 0,
 ) -> list[dict]:
     """Return injected alerts combined with live SQLite alerts (live first, deduplicated)."""
     from climate_platform.modules.monitor import alerts as alert_store
 
-    injected_rows = ctx.alerts.list_alerts(status=status)
+    injected_rows = ctx.alerts.list_alerts(status=status, limit=5000)
     live_rows = (
-        alert_store.list_alerts(status=status)
+        alert_store.list_alerts(status=status, limit=5000)
         if (include_live or alert_store.db_path().exists())
         else []
     )
@@ -1111,7 +1116,18 @@ def merge_alerts(
         tagged = dict(row)
         tagged.setdefault("source", "synthetic")
         combined.append(tagged)
-    return combined
+    clipped = [alert_store.as_of(row, at_ms) for row in combined]
+    combined = [row for row in clipped if row is not None]
+    combined = [row for row in combined if alert_store.in_window(row, from_ms, to_ms)]
+    combined.sort(
+        key=lambda row: (
+            row.get("status") == "resolved",
+            -(row.get("lastSlot") or row.get("lastAt") or 0),
+        )
+    )
+    offset = max(0, offset)
+    limit = max(1, min(limit, 20000))
+    return combined[offset : offset + limit]
 
 
 def _run_detection(feed: dict, root=None) -> int:

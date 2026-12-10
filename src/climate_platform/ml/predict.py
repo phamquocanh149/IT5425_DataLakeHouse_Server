@@ -297,14 +297,16 @@ def _summarize_regions(cells_df):
     return pd.DataFrame(rows).sort_values("region_id", kind="mergesort").reset_index(drop=True)
 
 
-def _score_frame(raw_df, estimator, card: dict, *, grid_reference_path=None, issue_date=None):
-    """Core inference routine operating on an in-memory DataFrame (no ``drought`` required)."""
+def _score_latest(
+    feature_df, latest_df, estimator, card: dict, source_coverage, *, grid_reference_path=None
+):
+    """Score one issue-date slice of an already-built feature frame.
+
+    Split out from :func:`_score_frame` so a backfill can build the (expensive) feature frame
+    once and score many issue dates without recomputing it per week.
+    """
     pd = features._pandas()
     np = features._numpy()
-
-    source_coverage = features.validate_four_sources(raw_df, require_drought=False)
-    feature_df = features.build_feature_frame(raw_df, require_drought=False)
-    latest_df = features.select_issue_slice(feature_df, issue_date=issue_date)
 
     as_of_ts = latest_df["week_date"].iloc[0]
     history_weeks_available = int((feature_df["week_date"].unique() < as_of_ts).sum())
@@ -391,6 +393,21 @@ def _score_frame(raw_df, estimator, card: dict, *, grid_reference_path=None, iss
     return cells_df, regions_df, meta
 
 
+def _score_frame(raw_df, estimator, card: dict, *, grid_reference_path=None, issue_date=None):
+    """Core inference routine operating on an in-memory DataFrame (no ``drought`` required)."""
+    source_coverage = features.validate_four_sources(raw_df, require_drought=False)
+    feature_df = features.build_feature_frame(raw_df, require_drought=False)
+    latest_df = features.select_issue_slice(feature_df, issue_date=issue_date)
+    return _score_latest(
+        feature_df,
+        latest_df,
+        estimator,
+        card,
+        source_coverage,
+        grid_reference_path=grid_reference_path,
+    )
+
+
 def predict_frame(
     input_df,
     model_path: str | Path,
@@ -427,3 +444,42 @@ def predict_next_week(
         grid_reference_path=grid_reference_path,
         issue_date=issue_date,
     )
+
+
+def predict_weeks(
+    warehouse_path: str | Path,
+    model_path: str | Path,
+    *,
+    grid_reference_path: str | Path | None = None,
+    start: str | None = None,
+    end: str | None = None,
+) -> list[tuple[str, object, object, dict]]:
+    """Score every warehouse issue week in ``[start, end]`` from one shared feature frame.
+
+    Returns ``[(as_of_week, cells_df, regions_df, meta), ...]`` sorted by week. Building the 130
+    causal features once and reusing it across weeks is what makes a full backfill cheap.
+    """
+    estimator, card = load_model_bundle(model_path)
+    raw_df = features.load_warehouse(warehouse_path, require_drought=False)
+    source_coverage = features.validate_four_sources(raw_df, require_drought=False)
+    feature_df = features.build_feature_frame(raw_df, require_drought=False)
+
+    weeks = sorted(feature_df["week_date"].dt.strftime("%Y-%m-%d").unique())
+    if start is not None:
+        weeks = [week for week in weeks if week >= str(start)]
+    if end is not None:
+        weeks = [week for week in weeks if week <= str(end)]
+
+    results: list[tuple[str, object, object, dict]] = []
+    for week in weeks:
+        latest_df = features.select_issue_slice(feature_df, issue_date=week)
+        cells_df, regions_df, meta = _score_latest(
+            feature_df,
+            latest_df,
+            estimator,
+            card,
+            source_coverage,
+            grid_reference_path=grid_reference_path,
+        )
+        results.append((week, cells_df, regions_df, meta))
+    return results

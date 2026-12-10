@@ -181,11 +181,32 @@ def monitor_router() -> APIRouter:
         )
 
     @router.get("/alerts")
-    async def get_alerts(status: str | None = Query(None)):
+    async def get_alerts(
+        status: str | None = Query(None),
+        from_ms: int | None = Query(None, alias="from", description="Data window start (epoch ms)"),
+        to_ms: int | None = Query(None, alias="to", description="Data window end (epoch ms)"),
+        at_ms: int | None = Query(
+            None, alias="at", description="As-of data time (epoch ms): hide/clip not-yet-arrived"
+        ),
+        limit: int = Query(500, ge=1, le=20000),
+        offset: int = Query(0, ge=0),
+    ):
         ctx, has_live = inject_store.active_overlay()
         if ctx is not None:
-            return _guarded(inject_store.merge_alerts, ctx, status=status, include_live=has_live)
-        return alert_store.list_alerts(status=status)
+            return _guarded(
+                inject_store.merge_alerts,
+                ctx,
+                status=status,
+                include_live=has_live,
+                from_ms=from_ms,
+                to_ms=to_ms,
+                at_ms=at_ms,
+                limit=limit,
+                offset=offset,
+            )
+        return alert_store.list_alerts(
+            status=status, from_ms=from_ms, to_ms=to_ms, at_ms=at_ms, limit=limit, offset=offset
+        )
 
     @router.post("/alerts")
     async def create_alert(payload: dict):

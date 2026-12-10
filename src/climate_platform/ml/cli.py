@@ -53,6 +53,24 @@ def _parse_predict(argv=None):
         help="Optional issue week (YYYY-MM-DD) to score instead of the latest warehouse week.",
     )
     parser.add_argument(
+        "--backfill",
+        action="store_true",
+        help=(
+            "Score one history snapshot per warehouse week (optionally limited by "
+            "--start/--end) into <serving>/forecast_history/ instead of a single latest week."
+        ),
+    )
+    parser.add_argument(
+        "--start",
+        default=None,
+        help="Backfill: first issue week (YYYY-MM-DD), inclusive.",
+    )
+    parser.add_argument(
+        "--end",
+        default=None,
+        help="Backfill: last issue week (YYYY-MM-DD), inclusive.",
+    )
+    parser.add_argument(
         "--force", action="store_true", help="Rebuild serving forecast even if inputs unchanged."
     )
     return parser.parse_args(argv)
@@ -60,15 +78,26 @@ def _parse_predict(argv=None):
 
 def predict_main(argv=None) -> int:
     args = _parse_predict(argv)
-    report = pipeline.run_forecast(
-        warehouse_path=args.warehouse,
-        model_path=args.checkpoint,
-        serving_dir=args.serving_dir,
-        grid_reference_path=args.grid_reference,
-        issue_date=args.issue_date,
-        force=args.force,
-        log=lambda message: print(message, file=sys.stderr),
-    )
+    if args.backfill:
+        report = pipeline.run_forecast_range(
+            warehouse_path=args.warehouse,
+            model_path=args.checkpoint,
+            serving_dir=args.serving_dir,
+            grid_reference_path=args.grid_reference,
+            start=args.start,
+            end=args.end,
+            log=lambda message: print(message, file=sys.stderr),
+        )
+    else:
+        report = pipeline.run_forecast(
+            warehouse_path=args.warehouse,
+            model_path=args.checkpoint,
+            serving_dir=args.serving_dir,
+            grid_reference_path=args.grid_reference,
+            issue_date=args.issue_date,
+            force=args.force,
+            log=lambda message: print(message, file=sys.stderr),
+        )
     print(json.dumps(report, indent=2, default=str))
     return 0 if report.get("status") in {"complete", "SKIPPED"} else 1
 

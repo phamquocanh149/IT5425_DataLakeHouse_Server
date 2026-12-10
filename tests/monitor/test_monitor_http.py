@@ -99,6 +99,56 @@ def test_ack_unknown_alert_is_404(client):
     assert client.post("/api/alerts/missing/ack").status_code == 404
 
 
+def test_alerts_endpoint_filters_by_data_window(client):
+    day = 86400 * 1000
+    base = 1651510800000
+    for index in range(3):
+        created = client.post(
+            "/api/alerts",
+            json={
+                "ruleId": "OUTLIER",
+                "feedId": "nldas_hourly",
+                "severity": "warning",
+                "message": f"m{index}",
+                "slot": base + index * day,
+            },
+        )
+        assert created.status_code == 200
+
+    windowed = client.get(f"/api/alerts?from={base + day}&to={base + 2 * day}")
+    assert windowed.status_code == 200
+    assert {row["slot"] for row in windowed.json()} == {base + day, base + 2 * day}
+
+    page = client.get(f"/api/alerts?from={base}&to={base + 2 * day}&limit=1&offset=1")
+    assert page.status_code == 200
+    assert len(page.json()) == 1
+
+
+def test_alerts_endpoint_hides_not_yet_arrived_with_at(client):
+    day = 86400 * 1000
+    base = 1651510800000
+    for index in range(3):
+        created = client.post(
+            "/api/alerts",
+            json={
+                "ruleId": "OUTLIER",
+                "feedId": "nldas_hourly",
+                "severity": "warning",
+                "message": f"m{index}",
+                "slot": base + index * day,
+            },
+        )
+        assert created.status_code == 200
+
+    # As-of the middle slot: only the alerts that had arrived by then are returned.
+    arrived = client.get(f"/api/alerts?at={base + day}")
+    assert arrived.status_code == 200
+    assert {row["slot"] for row in arrived.json()} == {base, base + day}
+
+    # As-of before the first slot: nothing has flowed in yet.
+    assert client.get(f"/api/alerts?at={base - day}").json() == []
+
+
 def test_outliers_endpoint_returns_dto_and_requires_auth(tmp_path, monkeypatch):
     from climate_platform.modules.monitor import service
 

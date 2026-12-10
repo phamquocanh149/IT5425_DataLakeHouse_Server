@@ -50,3 +50,12 @@ def write_drought_forecast(version_dir: str | Path, cells_df, regions_df, meta: 
         "meta": str(meta_path),
         "manifest": str(manifest_path),
     }
+
+
+def write_drought_forecast_history(week_root, cells_df, regions_df, meta: dict) -> dict:
+    """Write one issue-week forecast under a ``forecast_history/<as_of>/`` week root.
+
+    The week root is a miniature serving base, so this reuses the versioned writer's layout and
+    manifest unchanged. Backfill calls this once per week instead of churning ``versions/``.
+    """
+    return write_drought_forecast(week_root, cells_df, regions_df, meta)

@@ -134,3 +134,19 @@ def forecast_drought_regions_path(*, root: str | Path | None = None) -> Path:
 
 def forecast_drought_meta_path(*, root: str | Path | None = None) -> Path:
     return forecast_drought_dir(root=root) / "meta.json"
+
+
+def forecast_drought_history_root(*, root: str | Path | None = None) -> Path:
+    """Append-only store of per-issue-week forecasts, kept outside the versioned tree.
+
+    Each child directory is itself a miniature serving base (``<as_of>/forecast/drought/``), so
+    :func:`forecast_drought_*_path` and :func:`write_drought_forecast` work unchanged when the
+    child directory is passed as ``root``. Unlike ``versions/`` this tree is never pruned, so a
+    backfill can keep one snapshot per week for the whole replay window.
+    """
+    return serving_base(root) / "forecast_history"
+
+
+def forecast_drought_history_week_root(as_of: str, *, root: str | Path | None = None) -> Path:
+    """Root of a single weekly forecast snapshot, ready to pass to ``write_drought_forecast``."""
+    return forecast_drought_history_root(root=root) / str(as_of)

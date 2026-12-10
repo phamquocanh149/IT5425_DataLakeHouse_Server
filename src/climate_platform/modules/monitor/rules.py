@@ -288,21 +288,39 @@ def scan(root=None, feeds=None, *, alert_store=None, catalog_data=None) -> dict:
     feed_ids = feeds or [feed["id"] for feed in all_feeds if feed["id"] in _available(base)]
     created = 0
     by_feed = {}
+    cutoffs: dict[str, int] = {}
 
-    for feed_id in feed_ids:
-        feed = _feed_spec(feed_id, catalog_data)
-        if feed is None:
-            continue
-        feed_alerts = _scan_feed(base, feed, alerts, catalog_data=catalog_data)
-        by_feed[feed_id] = feed_alerts
-        created += feed_alerts
+    # The ledger exposes ``batch()``: one read + one write transaction for the whole scan. The
+    # in-memory overlay (``MemoryAlertStore``) has no batch and is skipped.
+    factory = getattr(alerts, "batch", None)
+    store = factory() if factory is not None else alerts
+    try:
+        for feed_id in feed_ids:
+            feed = _feed_spec(feed_id, catalog_data)
+            if feed is None:
+                continue
+            feed_alerts, latest = _scan_feed(base, feed, store, catalog_data=catalog_data)
+            by_feed[feed_id] = feed_alerts
+            created += feed_alerts
+            if latest is not None:
+                # An incident that has not recurred within one grouping window (2×cadence) of the
+                # newest data is closed, so the "open" list tracks the current state instead of
+                # accumulating every anomaly in the feed's whole history.
+                cutoffs[feed_id] = latest - max(_cadence_ms(feed) * 2, 1)
 
-    label_jumps = _scan_label_jump(base, alerts)
-    early = _scan_early_warning(base, alerts)
-    by_feed["usdm_weekly"] = by_feed.get("usdm_weekly", 0) + label_jumps
-    by_feed["nldas_hourly"] = by_feed.get("nldas_hourly", 0) + early
-    created += label_jumps + early
-    return {"alerts": created, "byFeed": by_feed}
+        label_jumps = _scan_label_jump(base, store)
+        early = _scan_early_warning(base, store)
+        by_feed["usdm_weekly"] = by_feed.get("usdm_weekly", 0) + label_jumps
+        by_feed["nldas_hourly"] = by_feed.get("nldas_hourly", 0) + early
+        created += label_jumps + early
+
+        resolve_stale = getattr(store, "resolve_stale", None)
+        resolved = resolve_stale(cutoffs) if resolve_stale is not None else 0
+    finally:
+        close = getattr(store, "close", None)
+        if close is not None:
+            close()
+    return {"alerts": created, "byFeed": by_feed, "resolved": resolved}
 
 
 def _available(base) -> set[str]:
@@ -312,17 +330,22 @@ def _available(base) -> set[str]:
     return {path.name for path in directory.iterdir() if path.is_dir()}
 
 
-def _scan_feed(base, feed, alerts, *, catalog_data=None) -> int:
-    """Read one feed's serving tables, then detect on the in-memory rows."""
+def _scan_feed(base, feed, alerts, *, catalog_data=None) -> tuple[int, int | None]:
+    """Read one feed's serving tables, then detect on the in-memory rows.
+
+    Returns ``(hits, latest_slot)`` so the caller can age out alerts older than the newest data.
+    """
     feed_id = feed["id"]
     feed_dir = Path(base) / "feeds" / feed_id
     slots = _read(feed_dir, "slots")
     if not slots:
-        return 0
+        return 0, None
     features_by_slot: dict[int, list[dict]] = {}
     for feature in _read(feed_dir, "features"):
         features_by_slot.setdefault(feature.get("slot"), []).append(feature)
-    return scan_feed_rows(feed, slots, features_by_slot, alerts, catalog_data=catalog_data)
+    hits = scan_feed_rows(feed, slots, features_by_slot, alerts, catalog_data=catalog_data)
+    latest = max((row.get("slot") or 0) for row in slots) or None
+    return hits, latest
 
 
 def scan_feed_rows(feed, slots, features_by_slot, alerts, *, catalog_data=None) -> int:

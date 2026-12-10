@@ -35,6 +35,173 @@ def test_alert_transition_unknown_returns_none(monitor_env):
     assert alerts.set_status("does-not-exist", "ack") is None
 
 
+def test_alert_times_follow_data_slot_not_scan_time(monitor_env):
+    first_slot = 1651510800000
+    second_slot = first_slot + 7 * 86400 * 1000
+    created = alerts.upsert_grouped(
+        rule_id="LOW_COMPLETENESS",
+        feed_id="usgs_daily",
+        severity="serious",
+        message="LOW_COMPLETENESS · usgs_daily",
+        slot=first_slot,
+        window_ms=14 * 86400 * 1000,
+    )
+    assert created["slot"] == first_slot
+    assert created["firstAt"] == first_slot
+    assert created["lastAt"] == first_slot
+    assert created["createdAt"]  # detection wall-clock time kept separately
+
+    updated = alerts.upsert_grouped(
+        rule_id="LOW_COMPLETENESS",
+        feed_id="usgs_daily",
+        severity="serious",
+        message="LOW_COMPLETENESS · usgs_daily",
+        slot=second_slot,
+        window_ms=14 * 86400 * 1000,
+    )
+    assert updated["id"] == created["id"]
+    assert updated["count"] == 2
+    assert updated["firstAt"] == first_slot
+    assert updated["lastAt"] == second_slot
+    assert updated["lastSlot"] == second_slot
+
+
+def test_ledger_rescan_is_idempotent(monitor_env):
+    window = 14 * 86400 * 1000
+    slot = 1651510800000
+    first = alerts.upsert_grouped(
+        rule_id="REGION_OUTAGE",
+        feed_id="usgs_daily",
+        severity="serious",
+        message="m",
+        slot=slot,
+        region="NW",
+        window_ms=window,
+    )
+    again = alerts.upsert_grouped(
+        rule_id="REGION_OUTAGE",
+        feed_id="usgs_daily",
+        severity="serious",
+        message="m",
+        slot=slot,
+        region="NW",
+        window_ms=window,
+    )
+    assert again["id"] == first["id"]
+    assert again["count"] == 1
+    assert len(alerts.list_alerts(status="open")) == 1
+
+
+def test_ledger_splits_when_data_gap_exceeds_window(monitor_env):
+    window = 7 * 86400 * 1000
+    start = 1651510800000
+    first = alerts.upsert_grouped(
+        rule_id="MISSING_BATCH",
+        feed_id="nldas_hourly",
+        severity="serious",
+        message="m1",
+        slot=start,
+        window_ms=window,
+    )
+    same = alerts.upsert_grouped(
+        rule_id="MISSING_BATCH",
+        feed_id="nldas_hourly",
+        severity="serious",
+        message="m2",
+        slot=start + window,
+        window_ms=window,
+    )
+    assert same["id"] == first["id"]
+
+    far = alerts.upsert_grouped(
+        rule_id="MISSING_BATCH",
+        feed_id="nldas_hourly",
+        severity="serious",
+        message="m3",
+        slot=start + 5 * window,
+        window_ms=window,
+    )
+    assert far["id"] != first["id"]
+    assert far["count"] == 1
+    assert len(alerts.list_alerts(status="open")) == 2
+
+
+def test_list_alerts_filters_by_data_window(monitor_env):
+    step = 86400 * 1000
+    base = 1651510800000
+    for index in range(3):
+        alerts.upsert_grouped(
+            rule_id="OUTLIER",
+            feed_id="nldas_hourly",
+            severity="warning",
+            message=f"m{index}",
+            slot=base + index * step,
+            feature_id="apcp",
+            region="NW",
+            window_ms=step // 2,
+        )
+    assert len(alerts.list_alerts()) == 3
+
+    window = alerts.list_alerts(from_ms=base + step, to_ms=base + 2 * step)
+    assert {row["slot"] for row in window} == {base + step, base + 2 * step}
+
+    page = alerts.list_alerts(from_ms=base, to_ms=base + 2 * step, limit=1, offset=1)
+    assert len(page) == 1
+
+
+def test_open_alerts_age_out_past_the_cutoff(monitor_env):
+    day = 86400 * 1000
+    old = 1651510800000
+    recent = old + 10 * day
+    alerts.upsert_grouped(
+        rule_id="R", feed_id="F", severity="serious", message="old", slot=old, window_ms=1000
+    )
+    alerts.upsert_grouped(
+        rule_id="R", feed_id="F", severity="serious", message="new", slot=recent, window_ms=1000
+    )
+    assert len(alerts.list_alerts(status="open")) == 2
+
+    with alerts.batch() as store:
+        resolved = store.resolve_stale({"F": recent - day})
+
+    assert resolved == 1
+    open_rows = alerts.list_alerts(status="open")
+    assert len(open_rows) == 1
+    assert open_rows[0]["slot"] == recent
+    assert len(alerts.list_alerts(status="resolved")) == 1
+
+
+def test_batched_scan_counts_distinct_slots_and_stays_stable(monitor_env):
+    window = 8 * 86400 * 1000
+    step = 7 * 86400 * 1000
+    base = 1651510800000
+    slots = [base + i * step for i in range(5)]
+
+    def run():
+        with alerts.batch() as store:
+            for slot in slots:
+                store.upsert_grouped(
+                    rule_id="LOW_COMPLETENESS",
+                    feed_id="usgs_daily",
+                    severity="serious",
+                    message="m",
+                    slot=slot,
+                    window_ms=window,
+                )
+
+    run()
+    rows = alerts.list_alerts(status="open")
+    assert len(rows) == 1
+    assert rows[0]["count"] == len(slots)
+    assert rows[0]["firstAt"] == slots[0]
+    assert rows[0]["lastAt"] == slots[-1]
+
+    run()  # a second identical scan must not inflate the count
+    rows = alerts.list_alerts(status="open")
+    assert len(rows) == 1
+    assert rows[0]["count"] == len(slots)
+
+
 def test_catalog_falls_back_to_default_without_serving_files(monitor_env):
     catalog = service.catalog()
     assert len(catalog["datasets"]) == 4
@@ -386,3 +553,55 @@ def test_forecast_http_endpoint_accepts_at(monitor_env, monkeypatch):
     regions = client.get("/api/forecast/drought/regions", params={"week": "2022-05-24"})
     assert regions.status_code == 200
     assert regions.json()["asOfWeek"] == "2022-05-24"
+
+
+def test_alert_list_as_of_clips_to_arrived_slots(monitor_env):
+    day = 86400 * 1000
+    base = 1651510800000
+    for index in range(3):
+        alerts.upsert_grouped(
+            rule_id="OUT_OF_RANGE",
+            feed_id="nldas_hourly",
+            severity="critical",
+            message="m",
+            slot=base + index * day,
+            feature_id="apcp",
+            window_ms=5 * day,
+        )
+
+    # No cutoff: the whole grouped span is visible.
+    everything = alerts.list_alerts()
+    assert len(everything) == 1
+    assert everything[0]["count"] == 3
+    assert everything[0]["lastAt"] == base + 2 * day
+
+    # As-of the second slot: count/lastAt stop at what has arrived by the dashboard clock.
+    partial = alerts.list_alerts(at_ms=base + day)
+    assert len(partial) == 1
+    assert partial[0]["count"] == 2
+    assert partial[0]["firstAt"] == base
+    assert partial[0]["lastAt"] == base + day
+    assert partial[0]["lastSlot"] == base + day
+
+    # Before the incident starts: it has not flowed in yet, so it is hidden.
+    assert alerts.list_alerts(at_ms=base - day) == []
+
+
+def test_as_of_recovers_slots_from_batch_ids_for_legacy_rows():
+    day = 86400 * 1000
+    base = 1651510800000
+    row = {
+        "slot": base,
+        "firstAt": base,
+        "lastSlot": base + 5 * day,
+        "lastAt": base + 5 * day,
+        "count": 3,
+        "batchIds": [f"B{base}", f"B{base + 2 * day}", f"B{base + 5 * day}"],
+    }
+    clipped = alerts.as_of(row, base + 2 * day)
+    assert clipped["count"] == 2
+    assert clipped["lastAt"] == base + 2 * day
+    assert clipped["lastSlot"] == base + 2 * day
+
+    # One day before the first hit: not yet arrived.
+    assert alerts.as_of(row, base - day) is None
